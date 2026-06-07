@@ -1,0 +1,70 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: clinic_db
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: clinicdb
+      MYSQL_USER: clinic_app
+      MYSQL_PASSWORD: clinic_pass
+    command: --default-authentication-plugin=mysql_native_password
+    volumes:
+      - mysqldata:/var/lib/mysql
+    ports:
+      - "3307:3306"   # host 3307 → container 3306 (a local mysqld already owns 3306)
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-prootpass"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    container_name: clinic_api
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: mysql+pymysql://clinic_app:clinic_pass@mysql:3306/clinicdb
+    ports:
+      - "8000:8000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+
+  mcp_query_server:
+    build: ./mcp_query_server
+    container_name: clinic_mcp_query
+    env_file: ./mcp_query_server/.env
+    environment:
+      # Inside the Docker network MySQL is reachable at mysql:3306 (the 3307 remap is
+      # host-only). These override whatever the .env file sets for DB connectivity.
+      MCP_DB_HOST: mysql
+      MCP_DB_PORT: 3306
+      MCP_DB_NAME: clinicdb
+      MCP_DB_USER: clinic_readonly
+      MCP_DB_PASSWORD: readonly_pass
+    ports:
+      - "8100:8100"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - ./mcp_query_server:/app
+
+  frontend:
+    build: ./frontend
+    container_name: clinic_web
+    environment:
+      VITE_API_URL: http://localhost:8000
+      VITE_MCP_URL: http://localhost:8100
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+
+volumes:
+  mysqldata:

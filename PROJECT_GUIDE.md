@@ -1,0 +1,868 @@
+# Cardiology Clinic Platform — The Complete Guide
+
+> A from-scratch, decision-by-decision walkthrough of this project: what it is, how it's
+> built, **why** each choice was made (and what was rejected), and every real problem hit
+> while getting it running. Read top to bottom to understand the whole thing; jump to
+> Part 8 for a file map or Part 7 for "how do I run/fix it".
+>
+> **The project is now complete — both files are built.** Parts 1–9 cover **File 1** (the
+> clinic app + database). **Parts 10–16 cover File 2** (the read-only natural-language query
+> server), from first principles to the advanced trade-offs. **Part 17 is an interview-prep
+> pack** — a 2-minute pitch plus the questions you're most likely to be asked, with answers.
+> If you read only one thing the night before an interview, read Part 0's concept primer
+> (Part 10.1) and Part 17.
+
+---
+
+## Part 0 — How to read this
+
+The project has two layers of documentation:
+- **`CLAUDE.md`** — the terse operating manual (constraints, commands, gotchas).
+- **`PROJECT_GUIDE.md`** (this file) — the *narrative*: the reasoning and history behind
+  what `CLAUDE.md` states as fact.
+
+If `CLAUDE.md` says "do X," this file explains *why X and not Y*.
+
+---
+
+## Part 1 — The big picture
+
+### What this is
+A **cardiology clinic platform**. It has two faces:
+1. A **public, no-login self-checkup** — anyone answers a short questionnaire and gets an
+   instant heart-health estimate from a machine-learning model, plus the department's
+   contact info. They can optionally consent to be saved as a **lead** for follow-up.
+2. A **staff portal** behind login with three roles — **assistant** (front desk: registers
+   and manages patients, runs assessments, converts leads), **doctor** (read-only view of
+   *only their assigned patients* + a "risk getting worse" monitor), and **admin** (assigns
+   patients to doctors, manages staff, sees everything).
+
+### Why "File 1 of 2"
+This was built from two specs that deliberately split the work:
+- **File 1** (`backend/` + `frontend/`) — the whole clinic app + database schema.
+- **File 2** (`mcp_query_server/`) — a *read-only natural-language query server* (an MCP
+  server) that lets staff ask questions in English and get answers from the database.
+
+**Decision: keep File 2 as a separate service, not woven into File 1.** Why — File 1 is the
+source of truth (all writes go through validated forms), and File 2 is a *read-only* consumer.
+Mixing an AI-driven query layer into the CRUD app would blur the "no AI writes anything"
+guarantee the clinic domain needs. Keeping them apart means File 2 can be deployed, rate-limited,
+audited, and *secured* independently — and it connects to the database as a different, weaker
+user. File 1's only obligation to File 2 is a **stable schema** (the view names/columns File 2
+queries). Both now live in one repo as sibling services, but they share nothing but that schema
+contract and the JWT signing key. **File 2's full story is Parts 10–16.**
+
+### The domain rule everything hinges on
+**A doctor can only ever see patients assigned to them.** This single rule shapes the auth
+design, the database (`patients.assigned_doctor_id`), every doctor endpoint, and the future
+File 2 (which must enforce the same scoping at query time). If you remember one thing, it's
+this.
+
+---
+
+## Part 2 — Foundations: the stack and why
+
+This project *extends an existing heart-disease predictor* — a FastAPI service wrapping a
+scikit-learn model saved as a `(model, scaler)` tuple in a `.pkl`. The clinic platform reuses
+that model unchanged and builds a clinic around it.
+
+| Choice | Why | What was rejected |
+|---|---|---|
+| **FastAPI** | Async, Pydantic validation, auto OpenAPI docs; matches the original predictor | Flask/Django — heavier or less typed |
+| **MySQL** (PyMySQL) | The spec mandated migrating from Postgres to MySQL | Postgres (original), SQLite (used only for tests) |
+| **`CHAR(36)` UUIDs** | MySQL has no native UUID type; `str(uuid.uuid4())` is portable | Postgres `UUID` type — doesn't exist in MySQL and breaks on SQLite |
+| **Generic `JSON` column** | Works on **both** MySQL and SQLite, so tests run without MySQL | Postgres `JSONB` — MySQL-only would break the SQLite test path |
+| **React + Vite + Tailwind via CDN** | Fast dev, no PostCSS build step; the CDN compiles Tailwind in-browser | A full Tailwind build pipeline — unnecessary for this size |
+| **JWT in localStorage** | Simple stateless auth matching the original project | Server sessions — more infra for no benefit here |
+
+**Why portability to SQLite matters so much:** the test suite runs on SQLite so CI needs no
+MySQL. That single requirement forced two decisions — `CHAR(36)` over native UUID, and generic
+`JSON` over `JSONB`. Any MySQL-only column type would silently break the tests.
+
+---
+
+## Part 3 — Architecture deep-dive
+
+### Backend layering (`backend/app/`)
+```
+core/        config (env-driven settings) + security (JWT, bcrypt hashing)
+database.py  engine + SessionLocal + get_db() dependency
+models/      SQLAlchemy ORM tables (users, patients, assessments, leads)
+schemas/     Pydantic request/response shapes (validation boundary)
+dependencies/auth.py  get_current_user + require_role factory
+services/    ml_service (prediction + imputation), monitoring (risk trends)
+routes/      auth, public, patients, doctor, admin, leads  (the HTTP surface)
+main.py      app wiring: create_all(), CORS, include routers
+```
+This is a deliberate **layered** design: routes are thin (validate → call service/DB →
+return), business logic lives in `services/`, and the DB shape lives in `models/`. A future
+maintainer can change a route without touching the model, or swap the model without touching
+routes.
+
+### Authentication & roles (`dependencies/auth.py`)
+- `get_current_user` decodes the JWT and loads the `User`.
+- `require_role(*roles)` is a **dependency factory** — it returns a checker that 403s anyone
+  whose role isn't allowed. Crucially, **admin passes every check**, so "assistant-only"
+  routes are automatically admin-accessible. This avoids listing `("assistant", "admin")`
+  everywhere.
+
+**Why a factory and not a decorator or middleware:** FastAPI's `Depends()` system composes
+cleanly — `Depends(require_role("doctor"))` is declarative, testable, and shows up in the
+OpenAPI docs. Middleware would be global and clumsy; manual checks in each route would be
+repetitive and easy to forget.
+
+### The data flow for a public checkup
+1. Browser posts 21 features to `POST /api/public/checkup` (no auth).
+2. `CheckupRequest` validates ranges; the 6 cardiac fields may be `null`.
+3. `ml_service.predict()` **estimates any missing cardiac fields** (see Part 4, the big bug),
+   assembles the feature vector in the fixed `FEATURE_COLUMNS` order, scales, predicts.
+4. The route adds department contact + an advice string and returns it. **Nothing is stored.**
+5. If the user consents, `POST /api/public/lead` stores a `Lead` (separate from patients).
+
+### Why `leads` is a separate table from `patients`
+A lead is an *anonymous, consented* contact from the public checkup. A patient is a *clinically
+onboarded* record. Keeping them separate means: (a) PII from un-onboarded leads never mixes
+into the patient table, (b) File 2's read allowlist can exclude `leads` wholesale, and (c)
+"converting" a lead is an explicit, auditable staff action — not an accident.
+
+---
+
+## Part 4 — The build journey (chronological, with the reasoning)
+
+### Stage 1 — Scaffolding File 1 from the spec
+Built the full tree as a **sibling directory** (`../clinic-platform`), not inside the
+heart-disease repo.
+**Why a sibling:** it's a self-contained project (its own Docker, CI, deps, git ignore) that
+only *borrows* the model `.pkl`. Nesting it inside the heart-disease git repo would entangle
+two unrelated projects' history. Copied the `.pkl` in; everything else is fresh.
+
+**Two deliberate deviations from the spec**, both bug-fixes:
+- Added `bcrypt==4.0.1`. The spec pinned `passlib[bcrypt]` but left bcrypt unpinned; modern
+  bcrypt removed the `__about__` attribute passlib 1.7.4 reads, which crashes the first
+  password hash. (This exact bug had bitten the sibling heart-disease project.)
+- Added `pydantic[email]`. The schemas use `EmailStr`, which needs `email-validator`; the
+  spec's requirements omitted it, which would crash on import.
+
+Verified: 18 backend tests pass on SQLite, frontend builds clean.
+
+### Stage 2 — Running it: four real problems, four decisions
+Getting `docker compose up` to actually serve the app surfaced a chain of issues:
+
+1. **Docker engine was down.** Started Docker Desktop and *polled* for the Linux engine
+   pipe to come up before continuing — rather than guessing a fixed sleep.
+
+2. **Host port 3306 was taken** by a local `mysqld`. **Decision: remap the container's host
+   port to `3307:3306`** rather than stop the user's other MySQL. Why — stopping someone
+   else's database is destructive and presumptuous; the backend talks to MySQL over the
+   Docker *network* (`mysql:3306`), so the host-port remap is invisible to the app. Least
+   disruption, zero risk.
+
+3. **The model wouldn't load** — `ModuleNotFoundError: No module named '_loss'`. Root cause:
+   the `.pkl` was created with **scikit-learn 1.8 / numpy 2.x**, but the spec pinned
+   `scikit-learn==1.3.2 / numpy==1.24.4`, far too old to unpickle it.
+   **Decision: bump the pins to match the model's environment** (`scikit-learn==1.8.0`,
+   `numpy==2.4.6`, `scipy==1.17.1`, `pandas>=2.2.2`) and drop the unused, now-incompatible
+   `imbalanced-learn`.
+   **Why not the alternatives:** downgrading the model (re-pickling with old sklearn) would
+   mean retraining or risky surgery on an artifact we don't own; pinning *up* to the known-good
+   versions is reproducible and exactly what produced the file. Rebuilt the backend image.
+
+4. **The seeded admin couldn't log in** — 422 on `admin@clinic.local`. Root cause:
+   `email-validator` (behind `EmailStr`) rejects reserved domains like `.local`.
+   **Decision: seed `admin@clinic.com`** (a real TLD).
+   **Why not loosen validation** (a custom email type that allows `.local`): real clinic staff
+   use real email domains; weakening validation to accommodate a fake domain is the wrong
+   trade. A real TLD is simpler and correct. Updated the README/CLAUDE.md references.
+
+After these four, login + checkup + the full stack worked end-to-end.
+
+### Stage 3 — Making the public checkup honest and understandable
+The first working version had three UX problems a real user would trip on:
+
+- **Every field was pre-filled** with dummy values (`50 / Male / 25 …`). A real person might
+  submit defaults without realizing. **Decision: required fields start *blank*; the user must
+  enter their own.** The advanced *cardiac* fields stayed defaulted at first because a layperson
+  won't have ECG/angiogram numbers (this evolved further in Stage 5).
+
+- **No explanations or normal ranges.** Added per-field help text and a healthy range to each
+  field (e.g. BMI → "Healthy: 18.5–24.9"). All this metadata lives in **one place**
+  (`services/checkupFields.js`) so it can't drift between the public and staff forms.
+
+- **Live color-coded borders.** As you type, a field's border turns green/amber/red by a
+  per-field `status(value)` threshold function. **Why encode thresholds as functions in the
+  config** rather than hardcode in the component: they're easy to tune and shared by both forms.
+
+- **The result said "Class 0/1/2/3."** That's the model's internal label — meaningless to a
+  patient. **Decision: map them to human-readable outcomes** ("No heart disease", "Mild risk —
+  Angina", …) in `RiskResult.jsx`'s `CLASS_LABELS`, sort the breakdown highest-first, and add a
+  heading explaining the percentages are "estimated chance of each outcome."
+
+### Stage 4 — The full UI overhaul
+The user wanted a big visual improvement and explicitly **no purple/violet**, "natural and
+user-friendly." **Decision: a warm rose + slate palette** (the user picked it from options),
+because rose ties to the cardiology/heart theme while staying calm, with rose reserved for
+primary actions and *severe/emergency* states.
+
+**Decision: build a real design system rather than restyle ad hoc.** In `index.html` the
+Tailwind CDN config defines a `brand` (rose) palette + the Inter font, and a
+`<style type="text/tailwindcss">` block defines reusable classes (`.card`, `.input`, `.label`,
+`.btn-primary`, …). Every page then composes those classes. **Why** — consistency (one place
+to change the look), less markup, and it makes new pages trivial. Added shared components:
+`Brand` (logo), and later `CheckupField` and `LeadsPanel`.
+
+### Stage 5 — The big correctness bug: optional fields masking risk
+**Symptom the user caught:** a clearly high-risk person was shown "No Heart Disease."
+
+**Root cause:** the 6 cardiac fields (`ca`, `thal`, `oldpeak`, `exang`, `slope`, `restecg`) are
+the model's **strongest** predictors. The public form sent them as fixed *normal* values — so
+the model saw "clean angiogram + clean ECG" for everyone and overrode the risk implied by age,
+blood pressure, cholesterol, and chest pain.
+
+**The fix (what the user asked for — derive them from the other answers):**
+- Schema: the 6 fields became `Optional` (default `None`).
+- `ml_service._risk_score()` builds a 0–1 risk estimate from the always-present fields
+  (age, sex, chest-pain type, BP, cholesterol, fasting sugar, max heart rate, family history,
+  smoking, BMI, activity, stress). `_impute_optional()` maps that score onto each missing
+  field (high score → narrowed vessels, reversible defect, high ST depression, exercise
+  angina, abnormal ECG). If a clinician supplies real values, estimation is skipped.
+- Frontend: the public form leaves these blank ("Not sure"); `toPayload` sends `null`.
+
+**Why a heuristic and not the "more correct" options:**
+- *Retraining a model without those 6 features* is the statistically cleanest fix — but it's a
+  much bigger change to an artifact shared with the other project, and the user explicitly
+  asked to "take the values of the optional fields according to the rest of the fields."
+- *Assuming normal* (the original behavior) is simply wrong — it hides real risk.
+- The heuristic is transparent, tunable, and strictly better than normal-defaults. It's
+  flagged in the code and docs as a heuristic, with retraining noted as a future option.
+
+Verified the gradient: severe profile → Severe/MI 74%, moderate → Mild/Angina 53%, healthy →
+No disease 91%.
+
+### Stage 6 — Admin staff list, lead conversion, and the prefill fix
+Three requests in one pass:
+- **Admin "see all staff + positions"** → `GET /api/admin/staff` + a staff table with role
+  badges in the admin dashboard.
+- **Convert leads → patients (admin *or* assistant)** → new `routes/leads.py` with
+  `GET /api/leads` and `POST /api/leads/{id}/convert`, both `require_role("assistant")` (admin
+  passes). Convert copies contact info, fills age/sex from the lead's checkup, **re-runs the
+  model to preserve that checkup as the patient's first assessment**, and marks the lead
+  `followed_up`. Surfaced via a shared `LeadsPanel` in both the admin and assistant dashboards.
+- **Assistant assessment form prefilled with dummy data** → `initialFromPatient()` prefills
+  only what the record knows (age, sex) and leaves the rest blank; the staff form now validates
+  required fields like the public one.
+
+**Decision: extract `CheckupField` and `LeadsPanel` shared components** instead of duplicating.
+Why — the public checkup and staff assessment render the same fields; the admin and assistant
+both list/convert leads. One component each = one place to fix bugs and keep behavior identical.
+
+---
+
+## Part 5 — Decision log (quick reference)
+
+| Decision | Chosen | Rejected & why |
+|---|---|---|
+| Where to build | Sibling `../clinic-platform` | Inside heart-disease repo — entangles two projects |
+| How to run | Docker (MySQL+API+web) | Local SQLite run — wouldn't exercise the real MySQL stack |
+| Port 3306 conflict | Remap host → 3307 | Stop the user's `mysqld` — destructive, presumptuous |
+| sklearn mismatch | Pin up to 1.8 / numpy 2 | Downgrade/re-pickle model — risky, not our artifact |
+| Admin email | Real TLD `admin@clinic.com` | Loosen `EmailStr` to allow `.local` — wrong trade-off |
+| Cardiac fields | Estimate from risk score | Assume normal (hides risk); retrain (bigger, future) |
+| Public form defaults | Required start blank | Pre-filled dummy values — users submit them blindly |
+| Styling | Shared design system | Ad-hoc per-page styles — drift and duplication |
+| Repeated UI | Shared components | Copy-paste — bugs fixed in one place only |
+| bcrypt | Pin `==4.0.1` | Unpinned — breaks passlib on modern bcrypt |
+
+---
+
+## Part 6 — The frontend in depth
+
+- **Design system** lives in `index.html` (Tailwind config + component classes). No
+  purple/violet; rose = primary/severe, slate = neutrals.
+- **`services/checkupFields.js`** is the single source of the 21-field config: labels, ranges,
+  `help`, `status()` thresholds, `optional` flags, plus `STEPS` (4 wizard groups),
+  `INITIAL_PUBLIC` (all blank), `DEFAULTS` (staff), `initialFromPatient()`, and `toPayload`
+  (empty → `null`).
+- **`components/CheckupField.jsx`** renders one field with all the above — used by both forms.
+- **`components/LeadsPanel.jsx`** — leads list + convert — used by admin and assistant.
+- **`components/RiskResult.jsx`** — `CLASS_LABELS` turns model classes into outcomes.
+- **Auth/routing**: `authService` stores JWT + role; `apiClient` attaches the token and, on
+  401, logs out and redirects to `/login` **only** from `/staff/*` (so the public page never
+  bounces). `ProtectedRoute` takes an optional `role` (admins bypass). Login routes by role.
+
+---
+
+## Part 7 — Running, testing, and troubleshooting
+
+### Run the full stack
+```bash
+cp backend/.env.example backend/.env       # set SECRET_KEY, DEPT_*
+docker compose up -d --build
+docker compose exec backend python seed_admin.py   # admin@clinic.com / admin12345
+```
+Frontend → http://localhost:3000 · API docs → http://localhost:8000/docs · MySQL on host **3307**.
+
+### Tests (SQLite, no MySQL needed)
+```bash
+cd backend
+DATABASE_URL=sqlite:///./test.db SECRET_KEY=test pytest tests/ -v
+```
+
+### Problems you might hit (and the fix)
+| Symptom | Cause | Fix |
+|---|---|---|
+| `compose` can't reach the engine | Docker Desktop not running | Start it, wait for the Linux engine |
+| `ports are not available: 3306` | A local MySQL owns 3306 | Already remapped to 3307; or stop the other one |
+| `No module named '_loss'` on predict | sklearn/numpy too old for the `.pkl` | Use the pinned `requirements.txt` (sklearn 1.8 / numpy 2) |
+| Login 422 on `*.local` email | `EmailStr` rejects reserved TLDs | Use a real domain (e.g. `.com`) |
+| UI changes don't show | Tailwind config cached / bind-mount inotify | Hard-refresh; `usePolling` is on for hot-reload |
+
+---
+
+## Part 8 — File map
+
+**Backend**
+- `app/main.py` — wiring (create_all, CORS, routers).
+- `app/core/config.py` — env settings (no defaults for `DATABASE_URL`/`SECRET_KEY`).
+- `app/core/security.py` — bcrypt hashing + JWT encode/decode.
+- `app/database.py` — engine (`pool_pre_ping`), `get_db`.
+- `app/models/db_models.py` — `users`, `patients`, `assessments`, `leads`.
+- `app/schemas/` — `auth`, `patient`, `checkup` (cardiac fields Optional), `lead`.
+- `app/dependencies/auth.py` — `get_current_user`, `require_role`.
+- `app/services/ml_service.py` — `predict` + `_risk_score`/`_impute_optional`.
+- `app/services/monitoring.py` — `flag_worsening_patients`.
+- `app/routes/` — `auth`, `public`, `patients`, `doctor`, `admin`, `leads`.
+- `seed_admin.py` — bootstrap the first admin.
+- `tests/` — `conftest`, `test_auth`, `test_public_checkup`, `test_patients`, `test_roles`.
+
+**Frontend** (`frontend/src/`)
+- `App.jsx`, `main.jsx` — routing + mount.
+- `components/` — `Brand`, `Navbar`, `ProtectedRoute`, `RiskResult`, `DepartmentContact`,
+  `CheckupField`, `LeadsPanel`.
+- `pages/` — `PublicCheckup`, `Login`, `AssistantDashboard`, `DoctorDashboard`,
+  `AdminDashboard`, `PatientForm`, `PatientDetail`.
+- `services/` — `apiClient`, `authService`, `checkupFields`.
+
+**Root** — `docker-compose.yml`, `.github/workflows/ci.yml`, `CLAUDE.md`, this guide.
+
+---
+
+## Part 9 — The hardening bundle that made File 2 possible
+
+Before File 2 could be built, File 1 was hardened so that File 2 would be both *safe* and
+*demoable*. This is the bridge between the two halves of the project — every item here exists
+specifically so File 2 can lean on it.
+
+1. **A read-only MySQL user + grants.** File 2 executes generated SQL, so the real guardrail is
+   a least-privilege DB account (`clinic_readonly`) that *physically cannot* read `leads` or
+   `password_hash` — not a prompt rule, an actual permission boundary.
+2. **Read-only SQL views** (`v_staff`, `v_patients`, `v_assessments`) in
+   `backend/db/readonly_setup.sql`. File 2 queries these, decoupled from table changes, with
+   sensitive columns (`password_hash`, raw input/probability JSON) physically excluded.
+3. **A machine-readable schema contract** (`backend/db/schema_manifest.json`) — column types,
+   enums (e.g. `predicted_class` 0–3, `sex` 1/0), relationships, and modelling hints ("current
+   risk = latest assessment by `created_at`"). File 2 injects this into the LLM prompt instead
+   of hand-maintaining a schema description.
+4. **The manual monitoring flag** (`patients.is_monitored` / `monitored_reason` /
+   `monitored_at`) so staff can "shift" a serious patient into a watch-list — and so File 2 can
+   answer "who is under monitoring?".
+5. **A cardiac-free public model** so the public self-checkup is honest (it never asks for
+   ECG/angiogram numbers a layperson can't have), while staff keep the full 21-feature clinical
+   model. (See the model discussion in Part 4/5; this is why there are two `.pkl`s.)
+6. **Realistic seed data + tests** — patients across doctors with multiple assessments over
+   time, plus tests for the imputation gradient, lead conversion, staff list, monitoring, and
+   role denials — to lock the contract before File 2 built on it.
+
+All of this serves the one rule from Part 1: **File 2 must enforce the same doctor-scoping and
+never touch what it shouldn't — and the cleanest way to guarantee that is at the database
+layer, not in a prompt.** Parts 10–16 are File 2 itself.
+
+---
+
+# ════════════  FILE 2 — THE READ-ONLY NL→SQL QUERY SERVER  ════════════
+
+## Part 10 — File 2: what it is and the one idea behind it
+
+### In one paragraph
+File 2 (`mcp_query_server/`) is a separate FastAPI service. A logged-in **doctor or admin**
+types a question in plain English — *"how many of my patients have severe risk?"* — and the
+service: (1) asks an LLM to turn it into a single SQL `SELECT`, (2) runs that SQL through a
+**guard** that rejects anything unsafe, (3) **rewrites the table names onto read-only views**
+so a doctor can only ever see their own patients, (4) runs it as a **SELECT-only database
+user**, and (5) returns the rows as a table — logging every request. It can *only read*. There
+is no code path in it that writes to the database.
+
+### The one idea: never trust the LLM with the boundary
+An LLM is a brilliant *translator* (English → SQL) and a terrible *security guard*. So the
+design treats the LLM as untrusted: it proposes SQL, and **three independent layers that don't
+involve the model** decide whether and how that SQL runs:
+
+```
+  English question
+        │
+        ▼
+   [ LLM ]  ── proposes one SELECT ──►  (untrusted text)
+        │
+        ▼
+   [ GUARD ]   single SELECT? no writes? only allowlisted tables/columns?   ──► reject if not
+        │
+        ▼
+   [ SCOPING ] rewrite `patients`→a doctor-specific view that filters to THEIR patients
+        │
+        ▼
+   [ DB USER ] clinic_readonly: SELECT on three views only; cannot write or read secrets
+        │
+        ▼
+      rows  (+ the SQL that ran, for transparency)  ──►  audit log
+```
+
+If *every* Python check were bypassed, the database user still could not write, could not read
+`leads`, and could not read `password_hash`. That "even if everything above fails, the floor
+still holds" property is the whole point. It's called **defence in depth**.
+
+### Why this shape (and not the obvious alternatives)
+- **Why not let the LLM call the database directly (an "autonomous agent")?** Because then the
+  model's output *is* the action. There's no place to stand between "model decided" and "row
+  changed." A fixed pipeline with a guard in the middle is inspectable and testable.
+- **Why read-only at all?** Letting an LLM generate writes against patient records is an
+  unacceptable risk — a hallucinated `UPDATE`/`DELETE` could corrupt clinical data. File 1
+  already provides every write via validated forms. File 2's job is *questions*, not changes.
+- **Why a separate service and not a route inside File 1?** Isolation: different process,
+  different port (8100), different — *weaker* — database user, independent audit log and rate
+  limits. The blast radius is contained by construction.
+
+---
+
+## Part 10.1 — Concept primer (read this first if the words are new)
+
+Every concept File 2 touches, shortest-useful-explanation first. If you can explain these, you
+can explain File 2.
+
+- **MCP (Model Context Protocol).** A simple convention for exposing "tools" an AI client can
+  call. Here it's two HTTP endpoints: `GET /mcp/tools` (advertises one tool, `query_clinic`)
+  and `POST /mcp/call` (runs it). You don't need the formal protocol to understand it — think
+  "a tidy HTTP API that an LLM-powered client can discover and call."
+- **NL→SQL (natural-language to SQL).** Turning "how many admitted patients?" into
+  `SELECT COUNT(...) FROM ... WHERE admission_status = 'admitted'`. An LLM is good at this *if*
+  you give it the exact schema and strict rules.
+- **LLM / `ChatOpenAI(gpt-4o-mini, temperature=0)`.** The translator. `temperature=0` means
+  "be deterministic / least random" — we want the *same* SQL for the same question, not
+  creativity.
+- **LangGraph.** A tiny library for building a **state machine of steps** (a graph of nodes
+  sharing one state dict). We use it for a *fixed, inspectable* sequence —
+  `generate_sql → guard` — not an autonomous loop. Why it matters: each step is explicit and
+  unit-testable, which is what makes an AI feature auditable.
+- **Allowlist vs denylist.** A denylist says "block these bad things" (and misses the ones you
+  didn't think of). An **allowlist** says "permit *only* these known-good things; deny
+  everything else by default." For patient data you always want the allowlist — the safe
+  default is *deny*.
+- **SQL injection / why a guard.** If untrusted text becomes SQL, an attacker (or a confused
+  LLM) could try `; DROP TABLE` or `UNION SELECT password_hash`. The guard enforces "exactly
+  one `SELECT`, no stacked statements, no comments, only allowlisted tables/columns."
+- **Least privilege.** Give an account the *minimum* it needs. `clinic_readonly` has `SELECT`
+  on three views — nothing else. It literally has no `INSERT`/`UPDATE`/`DELETE` grant, so a
+  write is impossible regardless of code.
+- **Defence in depth.** Multiple independent layers, so one failure isn't catastrophic: prompt
+  rules → guard → scoping → DB grants. Each alone would be "okay"; together they're robust.
+- **Row-level security (RLS).** Restricting *which rows* a principal can see (not just which
+  tables). A doctor must see only their patients' rows. We achieve it with **per-principal
+  views** (below).
+- **SQL view.** A saved query that behaves like a virtual table. `v_patients` is
+  `SELECT <safe columns> FROM patients`. Querying the view never exposes the columns it left
+  out (like `password_hash`).
+- **`SQL SECURITY DEFINER` (the trick that makes the views safe).** By default a view runs with
+  the *creator's* privileges, not the caller's. So `v_patients`, created by an admin/root user,
+  can read the base `patients` table even though the *caller* (`clinic_readonly`) has no
+  permission on that base table. The caller can only reach data *through* the view's fixed
+  column list. This is how we expose three safe windows while granting zero base-table access.
+- **JWT (JSON Web Token).** A signed token proving "who you are + your role," issued by File 1
+  at login. File 2 verifies the *same* token with the *same* secret key — so a doctor's
+  existing login works across both services without File 2 having its own user database.
+- **Audit log.** An append-only record (here JSON-lines) of every request: who asked, what
+  they asked, the SQL generated, whether the guard passed, how many rows came back. Essential
+  for a system that touches patient data.
+
+---
+
+## Part 11 — Building File 2, step by step (with the reasoning)
+
+The spec for File 2 came as a single markdown brief. The build wasn't "type it in" — several
+choices had to be made against what File 1 had *already* committed to. Here is the order it was
+actually done, and why each piece is shaped the way it is.
+
+### Step 1 — Verify the contract before writing a line
+Before building, two facts about File 1 were checked, because the whole service depends on them:
+- **The JWT carries `role` and `user_id`.** File 1 signs `{"user_id", "role", "email"}` at
+  login. File 2's `auth.py` reads exactly those claims. If they hadn't matched, cross-service
+  auth would silently fail. *Verified first* — cheap to check, expensive to discover later.
+- **The read-only views and their columns** (from `readonly_setup.sql` /
+  `schema_manifest.json`). The allowlist in File 2 must reference real columns; building it from
+  the actual view definitions (not the brief's example) avoids "column doesn't exist" at runtime.
+
+**Lesson worth saying in an interview:** *the first thing I did was confirm the integration
+points, not the happy path.*
+
+### Step 2 — The security core first: the allowlist (`schema_catalog.py`)
+This is the most important file, so it was written first. It is a Python dict:
+`ALLOWED_SCHEMA = { "patients": {...columns...}, "assessments": {...}, "users": {...} }`.
+Anything not in it is invisible to the system. Deliberately excluded: `password_hash`,
+`users.email`, the entire `leads` table, `patients.notes` (free-text may hold sensitive
+remarks), and the raw `inputs`/`probabilities` JSON blobs.
+
+**Why an allowlist and not "just block the bad columns":** a denylist is a promise to remember
+every secret forever. An allowlist makes the *default* deny — add a new column to the DB and
+File 2 can't see it until someone explicitly opts it in. For patient data, default-deny is the
+only defensible posture.
+
+It also produces the `schema_description_for_prompt()` text the LLM sees — so the model and the
+guard reason about the *same* clean schema.
+
+### Step 3 — The guard (`guard.py`): `validate_sql(sql) -> (ok, reason)`
+Keeps the signature from the original write-server's guard, but inverted to the allowlist and
+hardened. In order, it rejects anything that fails: exactly one statement (no stacked queries /
+no internal `;`), must start with `SELECT`, no banned keywords anywhere
+(`INSERT/UPDATE/DELETE/DROP/...`, plus `INTO`/`OUTFILE`/`LOAD_FILE` to block `SELECT … INTO
+OUTFILE`), no SQL comments (`--`, `/* */`, `#`), no `SELECT *`, every `FROM`/`JOIN` table in the
+allowlist, and every qualified `table.column` in that table's allowlist. (The bare-column
+heuristic is explained in Part 14.)
+
+**Why regex + `sqlparse` and not a full SQL parser/AST?** A complete MySQL grammar is huge and
+still wouldn't *decide policy* for you. The guard only needs to answer a yes/no safety question
+over a deliberately narrow shape (single SELECT, qualified columns — which the prompt instructs
+the LLM to always produce). Combined with the **DB-level** SELECT-only grant underneath it, a
+focused lexical guard is the right amount of rigor. The grant is the backstop; the guard is the
+fast, friendly "no."
+
+### Step 4 — Scoping (`scoping.py`): the doctor-can-only-see-their-own rule
+After the guard proves the SQL is a safe shape, scoping guarantees *which rows* come back. We
+**never** trust the LLM to add `WHERE assigned_doctor_id = …`; instead we rewrite the table
+names so the query physically hits a pre-filtered view. (The deep decision here — *option A:
+per-doctor views* — is Part 12.)
+
+### Step 5 — The LLM pipeline (`pipeline.py`): LangGraph, like the prior agent
+A two-node LangGraph: `generate_sql` (prompt the model with the schema + strict rules, strip
+code fences) → `guard`. Deterministic, inspectable, `temperature=0`. Execution happens
+*outside* the graph so scoping can be injected between "guard passed" and "run it."
+
+**Why LangGraph for two nodes (isn't that overkill)?** Two reasons: it matches the existing
+`sql_agent.py` stack (consistency across the codebase, and an honest "I reused our pattern"
+story), and it makes the pipeline trivially extendable (add a "repair SQL on guard failure" node
+later) without restructuring. The cost is one dependency we already use.
+
+### Step 6 — Execution + audit (`executor.py`, `audit.py`) and the entrypoint (`main.py`)
+`executor.run_select` runs the scoped SQL on a fresh `clinic_readonly` connection in a
+`ThreadPoolExecutor` (DB calls are blocking; this keeps the async event loop free), capping rows
+at `MAX_ROWS`. `audit.audit_log` appends one JSON line per request. `main.py` wires the flow in
+`POST /mcp/call`: NL→SQL+guard → scope (doctor vs admin) → execute → return rows **plus the
+pre-scoping SQL** (so the user sees what was asked, in clean logical-table form).
+
+### Step 7 — Tests, then Docker, then the frontend
+Tests were written to lock the security behaviour (Part 14/16). Then the `Dockerfile`,
+`docker-compose` service (port 8100), the option-A DB grants, and finally the one frontend page
+("Ask DB," doctor/admin only).
+
+---
+
+## Part 12 — The headline decision: scoping option A, but reconciled with File 1
+
+This is the most interesting design decision in File 2 and the one most worth being able to
+talk through.
+
+### The requirement
+A doctor must only ever see *their* patients' rows — even if the LLM forgets the filter. The
+spec offered two strategies and asked us to pick:
+- **Option A — per-doctor views.** For each doctor, create views
+  `v_patients_<id>` / `v_assessments_<id>` that already filter to that doctor's patients, then
+  rewrite the query's table names to those views. Database-enforced, clean.
+- **Option B — query wrapping.** Wrap the LLM's SQL and try to append a doctor filter at
+  execution time. The spec itself notes this is fragile (a subquery could still select all
+  patients).
+
+We were told to use **option A** — and it's the better "interview story" anyway: *row-level
+security via per-principal views.*
+
+### The conflict I had to resolve
+File 1 had **already** shipped a strong guarantee (documented and tested): `clinic_readonly` has
+`SELECT` on the three `v_*` views **only — zero base-table grants** — so it *physically cannot*
+read `users.password_hash` or the `leads` table (`ERROR 1142`).
+
+But the File-2 brief's version of option A had the read-only user run
+`CREATE VIEW … AS SELECT … FROM patients` — i.e. build per-doctor views **directly on the base
+tables**, which requires granting that user `SELECT` on the base tables. **That would quietly
+undo File 1's guarantee:** once `clinic_readonly` can read base `users`, `password_hash` is
+physically reachable again (only the Python guard would stand in the way).
+
+So the literal spec and File 1's existing security posture were in tension. I had to choose.
+
+### What I chose, and why
+**I built the per-doctor views on top of the existing `v_*` views, not the base tables.** So:
+- `v_patients_<id>` is `SELECT <cols> FROM v_patients WHERE assigned_doctor_id = <id>` — it
+  reads the *view*, not the base table.
+- `clinic_readonly` is granted `CREATE VIEW` (to make the per-doctor views) but **still no
+  base-table `SELECT`**.
+
+The key insight that makes this safe: **`CREATE VIEW` does not bypass the `SELECT` requirement
+on the objects a view references.** You can only build a view over data you can already read.
+Since `clinic_readonly` can only read the `v_*` views (which already exclude `password_hash` and
+`leads`), every per-doctor view it builds is *also* confined to that safe surface. The
+guarantee survives intact — verified the same way (`ERROR 1142` on `leads` and base `users`).
+
+Admins, who aren't row-scoped, are rewritten onto the shared `v_*` views (all rows, still no
+secrets). `users` references in any query are rewritten to `v_staff`.
+
+### Why not the alternatives
+| Alternative | Why rejected |
+|---|---|
+| **Follow the brief literally** (grant base-table SELECT, build views on base tables) | Silently weakens File 1's audited "can't read `password_hash`" guarantee. A regression disguised as "following the spec." |
+| **Option B (query wrapping)** | The spec itself flags it as fragile; a doctor could craft/sub-select around the filter. Not defensible for patient privacy. |
+| **Pre-create every doctor's views up front** | Doctors are added over time; you'd need a hook on staff creation and a privileged connection doing DDL eagerly. Lazy creation on first query is simpler and self-healing. |
+| **Have File 2 hold a privileged DB account to create views** | Defeats the isolation — the service should hold the *weakest* credentials that work, not admin ones. |
+
+### One more sub-decision: `CREATE VIEW`, not `CREATE OR REPLACE`
+`CREATE OR REPLACE VIEW` needs the `DROP` privilege — and granting `DROP` to the read-only user
+would let it drop base tables. Unacceptable. So `ensure_doctor_views()` uses plain `CREATE VIEW`
+and **ignores the "already exists" error (errno 1050)**. This needs only `CREATE VIEW`, never
+`DROP`. It's safe to re-run, and because the per-doctor view's `WHERE assigned_doctor_id = <id>`
+is evaluated at *query* time, an existing view always reflects the current patient assignments —
+so there's never a reason to replace it.
+
+---
+
+## Part 13 — Obstacles hit while building File 2 (and the fix each time)
+
+Real problems, in the order they happened:
+
+1. **Spec-vs-File-1 security conflict** (the big one, Part 12). *Fix:* build per-doctor views on
+   the `v_*` views and grant `CREATE VIEW` without base-table `SELECT`, preserving File 1's
+   isolation. *Why this and not "just do what the brief says":* the brief's way is a security
+   regression; matching the brief's *intent* (DB-enforced row scoping) while keeping File 1's
+   guarantee is strictly better.
+
+2. **Word-boundary table rewriting could corrupt names.** Rewriting `patients` → `v_patients_x`
+   must not also mangle `assessments`, and must not double-rewrite. *Fix:* replace longer names
+   first and use `\bword\b` regexes; because `v_patients_x` has `patients` preceded by `_` (a
+   word character), the boundary doesn't match inside it, so there's no double-substitution.
+   Locked by `test_scoping.py`.
+
+3. **`CREATE OR REPLACE` would require `DROP`** (Part 12). *Fix:* plain `CREATE VIEW` + ignore
+   errno 1050.
+
+4. **Local test environment couldn't install the pinned deps.** The service pins
+   `pydantic==2.5.0`, whose `pydantic-core==2.14.1` has **no prebuilt wheel for Python 3.13**;
+   building from source failed (`ForwardRef._evaluate() missing 'recursive_guard'` — a 3.13 API
+   change the old Rust build hit). *Fix:* the service itself runs **Python 3.11 in Docker**
+   (where the pins resolve), and for *local* verification I used a throwaway venv with current
+   `pydantic`/`pydantic-settings`. *Why acceptable:* the guard and scoping logic don't depend on
+   the pydantic version; the security-critical tests pass identically. The pins exist to match
+   the LangChain stack in the container, not the local check.
+
+5. **The shell mangled Windows paths.** The Bash tool ran under Git-Bash and stripped the
+   backslashes in `.venv\Scripts\python.exe`. *Fix:* switched to PowerShell for venv/`pip`
+   operations and quoted absolute paths. *Lesson:* on Windows, use the native shell for native
+   paths.
+
+6. **A transient outage of the environment's safety classifier** blocked file writes mid-task.
+   *Fix:* waited (in the background) for it to recover rather than hammering it, then resumed.
+   Not a code issue — noted only because it's part of the honest history.
+
+---
+
+## Part 14 — The guard in depth (the part interviewers probe)
+
+The guard is where "is this safe?" is actually decided in code, so expect questions on it.
+
+### What it checks, and the order (fail fast)
+1. Non-empty.
+2. **Exactly one statement** (via `sqlparse`) and **no internal `;`** — kills stacked queries
+   like `SELECT … ; DROP TABLE …`.
+3. **Starts with `SELECT`** — read-only shape.
+4. **No banned keyword anywhere** (`INSERT/UPDATE/DELETE/DROP/ALTER/TRUNCATE/CREATE/REPLACE/
+   GRANT/REVOKE/CALL/EXEC…`, plus `INTO/OUTFILE/LOAD_FILE/DUMPFILE` to stop file exfiltration).
+5. **No comments** (`--`, `/* */`, `#`) — comments are a classic way to smuggle/obfuscate.
+6. **No `SELECT *`** — columns must be named, so nothing leaks by wildcard.
+7. **Tables allowlisted** — every `FROM`/`JOIN` target must be `patients`/`assessments`/`users`.
+8. **Qualified columns allowlisted** — every `table.column` must be in `ALLOWED_SCHEMA`.
+
+### The honest caveat: the bare-column heuristic
+Fully validating *unqualified* columns (e.g. `WHERE age > 60` with no table prefix) without a
+real SQL parser is hard — you can't always tell a column from an alias or a function name. The
+guard handles this conservatively: it only **rejects** a bare identifier that's used in a
+comparison (`ident =/<>/LIKE/IN …`) and isn't a known allowed column; aliases and functions pass.
+To make this robust in practice, the **LLM prompt instructs the model to always qualify columns
+with their table name** — so in the real flow the strict `table.column` check (rule 8) does the
+heavy lifting. And underneath it all, the DB grant means even a column that slipped past can only
+ever resolve against the three safe views.
+
+**Why that's an acceptable design and not a hole:** it's defence in depth. The guard is one of
+*four* layers. The lexical check is the fast, user-friendly rejection; the database's SELECT-only
+grant on secret-free views is the hard guarantee. An interviewer who pushes on "but regex SQL
+parsing is imperfect" is right — and the correct answer is "which is exactly why the real
+boundary is the database account, not the regex."
+
+### How it's tested
+`test_guard.py` (15 cases) asserts the boundary directly: it **blocks** `SELECT *`, `DELETE`,
+`UPDATE`, the `leads` table, `users.password_hash`, `users.email`, multi-statements, comments
+(both styles), and `INTO OUTFILE`; it **allows** valid column selects, an aggregate `GROUP BY`,
+and a patients-↔-users join on doctor name. `test_scoping.py` (6 cases) proves table names are
+rewritten onto the per-doctor (doctor) / shared (admin) views and that UUIDs become safe
+identifiers. These run with **no database and no OpenAI key** — pure functions — so they're fast
+and CI-friendly. `test_pipeline.py` mocks the LLM and checks the guard rejects writes plus the
+auth gating (assistant → 403, no token → 401).
+
+---
+
+## Part 15 — File 2 decision log (quick reference)
+
+| Decision | Chosen | Rejected & why |
+|---|---|---|
+| Trust model | LLM is untrusted; 3 non-LLM layers decide | LLM-as-agent calling the DB — no place to enforce policy |
+| Read/write | Read-only service, no write path | AI-generated writes to patient data — unacceptable risk |
+| Where it lives | Separate service, port 8100, weaker DB user | A route inside File 1 — shares process & privileges |
+| Column policy | **Allowlist** (default-deny) | Denylist — must remember every secret forever |
+| Guard tech | `sqlparse` + regex over a narrow shape | Full SQL AST — huge, and still doesn't decide policy |
+| Pipeline | LangGraph fixed `generate→guard` | Autonomous tool-loop — not inspectable/testable |
+| Row scoping | **Option A: per-doctor views** | Option B (query-wrap) — spec calls it fragile |
+| View base | Per-doctor views over the **`v_*` views** | Over base tables — needs base SELECT, breaks File 1's secret-isolation |
+| View privilege | `CREATE VIEW` only, ignore errno 1050 | `CREATE OR REPLACE` — needs `DROP`, lets readonly drop tables |
+| View creation timing | Lazy, on a doctor's first query | Eager pre-creation — needs a staff-creation hook + privileged DDL |
+| Admin scoping | None (sees all), but rewritten onto `v_*` | Base tables — readonly has no base grants anyway |
+| Auth | Verify File 1's JWT with shared secret | Its own user table — duplicate of File 1 |
+| DB calls | `ThreadPoolExecutor` (blocking off the loop) | Blocking the async event loop directly |
+| Local test deps | Current pydantic in a throwaway venv | The 3.13-incompatible pins — service runs 3.11 in Docker |
+
+---
+
+## Part 16 — File 2 file map, run, and test
+
+### File map (`mcp_query_server/`)
+- `app/config.py` — env settings (`MCP_DB_*`, shared `SECRET_KEY`, `OPENAI_*`, `MAX_ROWS`).
+- `app/schema_catalog.py` — **the allowlist** + the prompt's schema description.
+- `app/guard.py` — `validate_sql()` (Part 14).
+- `app/scoping.py` — per-doctor views over `v_*`; `scope_query_for_doctor/_admin`,
+  `ensure_doctor_views` (Part 12).
+- `app/pipeline.py` — LangGraph `generate_sql → guard`, `ChatOpenAI(gpt-4o-mini, temp=0)`.
+- `app/auth.py` — verify clinic JWT; only `doctor`/`admin` (else 403/401).
+- `app/executor.py` — read-only execution on `clinic_readonly`, row cap, thread pool.
+- `app/audit.py` — JSON-lines audit log.
+- `app/main.py` — `/health`, `/mcp/tools`, `/mcp/call` (the orchestration).
+- `db/scoping_grants.sql` — option-A grants (`CREATE VIEW` + `SHOW VIEW`, no base SELECT).
+- `tests/` — `test_guard.py`, `test_scoping.py`, `test_pipeline.py`, `conftest.py`.
+- `Dockerfile`, `requirements.txt`, `.env.example`, `README.md`.
+- **Frontend:** `frontend/src/pages/AskDb.jsx` + `services/mcpClient.js`; "Ask DB" link in
+  `Navbar.jsx` (doctor/admin only); route `/staff/ask`; `ProtectedRoute` now accepts a role array.
+
+### Run it
+```bash
+# (once) read-only surface + option-A grants, in this order:
+docker compose exec -T mysql mysql -uroot -prootpass clinicdb < backend/db/readonly_setup.sql
+docker compose exec -T mysql mysql -uroot -prootpass clinicdb < mcp_query_server/db/scoping_grants.sql
+# configure (SECRET_KEY MUST match File 1; set OPENAI_API_KEY) and start:
+cp mcp_query_server/.env.example mcp_query_server/.env
+docker compose up -d --build mcp_query_server
+# → service on http://localhost:8100 ; "Ask DB" appears in the frontend for doctor/admin.
+```
+
+### Test it (no DB, no OpenAI key needed for the security tests)
+```bash
+cd mcp_query_server
+pip install -r requirements.txt
+pytest tests/ -v
+# security-only (need just sqlparse): 
+pytest tests/test_guard.py tests/test_scoping.py -v   # 21 cases
+```
+
+---
+
+## Part 17 — Interview prep pack
+
+Read this last, the night before. It assumes you've skimmed Part 10.1 (concepts) and Part 12
+(the headline decision).
+
+### 17.1 — The 2-minute pitch (say this when asked "tell me about the project")
+> "It's a cardiology clinic platform in two parts. **Part one** is a FastAPI + React app over a
+> MySQL database: a public, no-login heart-risk self-checkup powered by a scikit-learn model,
+> and a staff portal with three roles — assistant, doctor, admin — where every write goes
+> through a validated form. The load-bearing rule is *a doctor can only see patients assigned to
+> them*. **Part two** is a separate read-only service: a doctor or admin asks a question in
+> plain English, an LLM turns it into a single SQL `SELECT`, and then — because you can't trust
+> an LLM with security — three non-AI layers take over: a guard that allows only safe
+> single-SELECTs over an allowlist of columns, row-scoping that rewrites the query onto
+> per-doctor database views so a doctor physically can't see other patients, and a least-
+> privilege database user that has SELECT on three views only and literally cannot write or read
+> secrets like password hashes. Every request is audit-logged. The theme of the whole thing is
+> **defence in depth**: even if the AI and every code check failed, the database account itself
+> still couldn't do harm."
+
+### 17.2 — The five questions you're most likely to get
+**Q: How do you stop the LLM from doing something dangerous with SQL?**
+A: I treat the LLM as an untrusted translator. Its output passes through a guard (single SELECT,
+no writes/comments/`SELECT *`, allowlisted tables *and* columns), then scoping rewrites the
+tables onto read-only views, then it runs as a SELECT-only DB user. Four independent layers; the
+LLM controls none of them. The hard guarantee is the database grant — the regex guard is just
+the fast, friendly rejection on top.
+
+**Q: A doctor asks a question and the LLM forgets to filter to their patients. What happens?**
+A: Nothing bad — I never rely on the LLM for that. After the guard passes, I rewrite the table
+names: `patients` becomes a per-doctor view `v_patients_<id>` that's defined as
+`… WHERE assigned_doctor_id = <that doctor>`. The filter lives in the view, which the doctor
+can't influence. Admins get the unscoped shared views.
+
+**Q: Why per-doctor *views* and not just appending a WHERE clause?**
+A: Appending is fragile — a subquery can sidestep it, which the spec itself warned about. A
+per-principal view is row-level security enforced by the database: the doctor's query simply
+*cannot* reference rows outside the view. It's also a cleaner story and easy to test.
+
+**Q: Walk me through the trickiest decision.** *(This is your best moment — Part 12.)*
+A: The brief's version of per-doctor views built them on the base tables, which needs granting
+the read-only user SELECT on base tables — but that would undo a guarantee File 1 already
+shipped: that account physically can't read `password_hash` or the `leads` table. So I built the
+per-doctor views *on top of the existing safe views* instead, and granted only `CREATE VIEW`.
+The insight is that `CREATE VIEW` doesn't bypass the SELECT requirement on referenced objects —
+so the account can only build views over data it can already see, which is the secret-free
+surface. I matched the spec's *intent* (DB-enforced scoping) without regressing security.
+
+**Q: How do the two services share login?**
+A: File 1 issues a JWT at login signed with a secret key, carrying the user's id and role. File
+2 verifies the *same* token with the *same* key and algorithm, and only accepts `doctor`/`admin`
+(assistants and the public get 403). No second user database — the token is the shared contract.
+
+### 17.3 — Rapid-fire facts (the things that sound impressive and are true)
+- **Defence in depth:** prompt rules → lexical guard → view-based scoping → least-privilege DB
+  user. Each independent; the floor is the DB grant.
+- **Allowlist, not denylist** — default-deny on tables *and* columns.
+- **`SQL SECURITY DEFINER` views** let a weak user read three safe windows with zero base-table
+  grants.
+- **Two ML models** — a 21-feature clinical model (staff, with imputation of missing cardiac
+  fields) and a 15-feature cardiac-free public model (honest for a layperson who has no ECG).
+- **Conservative monitoring threshold** in the clinical flow biases toward *sensitivity*
+  (flagging disease) over specificity — the right error to make in medicine.
+- **`temperature=0`** for reproducible SQL; **LangGraph** for an inspectable, testable pipeline.
+- **Tests run with no DB and no API key** — the security-critical guard/scoping tests are pure
+  functions (21 cases), so CI is fast and the boundary is locked.
+- **`ThreadPoolExecutor`** keeps blocking DB calls off the async event loop.
+- **Audit log** (JSON-lines) records who asked what, the SQL, the guard verdict, and row counts.
+
+### 17.4 — If asked "what would you improve / what are the limits?" (honest answers score points)
+- The guard's *bare-column* check is heuristic (Part 14); a real SQL AST would be stricter — but
+  the DB grant is the actual boundary, so it's defence in depth, not a hole.
+- The rate-limiter (File 1) and any per-process caches are in-memory — a multi-instance
+  deployment would need a shared store (e.g. Redis).
+- The public model trades disease *sub-typing* accuracy for an honest no-ECG triage; a larger
+  dataset would help. The clinical model + imputation is the higher-fidelity path.
+- Per-doctor views accumulate one pair per doctor; harmless at clinic scale, but you'd add a
+  cleanup job at very large staff counts.
+- Secrets (`readonly_pass`, `SECRET_KEY`) are local-dev defaults — rotate and inject via a
+  secrets manager before any real deployment.
+
+### 17.5 — Glossary you can rattle off
+**Defence in depth** · **Least privilege** · **Allowlist (default-deny)** · **Row-level
+security** · **`SECURITY DEFINER` view** · **SQL injection / stacked queries** · **JWT** ·
+**NL→SQL** · **MCP tool** · **LangGraph state machine** · **idempotent (re-runnable) SQL** ·
+**audit log**. For each, you have a one-sentence definition in Part 10.1 and a concrete place
+it's used in this project — that pairing (definition + "and here's where I used it") is what
+makes an answer land.
+
+---
+
+*End of guide. Parts 1–9: File 1. Parts 10–17: File 2. The single sentence that ties it all
+together — **never trust the model with the security boundary; enforce it in the database** —
+is worth leading with and closing on.*

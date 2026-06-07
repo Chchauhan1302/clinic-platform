@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.db
+*.pkl
+node_modules/
+dist/
+.env
+.env.local
+mcp_audit.log
+mcp_query_audit.log
+*audit*.log
+.pytest_cache/
+env/
+ENV/
+.DS_Store

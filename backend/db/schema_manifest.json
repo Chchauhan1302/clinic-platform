@@ -1,0 +1,81 @@
+{
+  "$comment": "Read-only query surface for the File 2 NL->SQL MCP server. Generated to match backend/db/readonly_setup.sql. File 2 should load this to ground its SQL generation. It must query ONLY the views listed here, connecting as the clinic_readonly user.",
+  "database": "clinicdb",
+  "dialect": "mysql",
+  "connection": {
+    "host": "localhost",
+    "port": 3307,
+    "user": "clinic_readonly",
+    "password": "readonly_pass",
+    "note": "Port 3307 on the host maps to the container's 3306. The clinic_readonly account has SELECT on the v_* views ONLY — it physically cannot read base tables, leads, or password hashes."
+  },
+  "guardrails": [
+    "Only SELECT statements. No INSERT/UPDATE/DELETE/DDL (the account lacks the grants anyway).",
+    "Query only the views below — never base tables (users, patients, assessments, leads).",
+    "The `leads` table (un-onboarded public PII) is intentionally NOT exposed.",
+    "password_hash is never exposed."
+  ],
+  "views": {
+    "v_staff": {
+      "description": "Clinic staff accounts (assistant, doctor, admin). Public users are never staff.",
+      "primary_key": "id",
+      "columns": {
+        "id": {"type": "char(36)", "description": "UUID primary key."},
+        "full_name": {"type": "varchar", "description": "Staff member's name."},
+        "email": {"type": "varchar", "description": "Login email."},
+        "role": {"type": "varchar", "description": "One of: assistant, doctor, admin.", "enum": ["assistant", "doctor", "admin"]},
+        "is_active": {"type": "tinyint(1)", "description": "1 = active account, 0 = deactivated."},
+        "created_at": {"type": "datetime", "description": "When the account was created."}
+      }
+    },
+    "v_patients": {
+      "description": "Registered clinic patients (created by staff via forms). Distinct from anonymous public leads.",
+      "primary_key": "id",
+      "columns": {
+        "id": {"type": "char(36)", "description": "UUID primary key."},
+        "full_name": {"type": "varchar", "description": "Patient name."},
+        "age": {"type": "int", "description": "Age in years (nullable)."},
+        "sex": {"type": "int", "description": "1 = male, 0 = female (matches model encoding).", "enum": {"1": "male", "0": "female"}},
+        "phone": {"type": "varchar", "description": "Contact phone (nullable)."},
+        "email": {"type": "varchar", "description": "Contact email (nullable)."},
+        "room_number": {"type": "varchar", "description": "Ward/room, e.g. 'ICU-3', '204' (nullable)."},
+        "admission_status": {"type": "varchar", "description": "Current admission state.", "enum": ["outpatient", "admitted", "discharged", "deceased"]},
+        "admitted_at": {"type": "datetime", "description": "When admitted (nullable)."},
+        "discharged_at": {"type": "datetime", "description": "When discharged/deceased (nullable)."},
+        "assigned_doctor_id": {"type": "char(36)", "description": "FK -> v_staff.id of the assigned doctor (nullable).", "references": "v_staff.id"},
+        "is_monitored": {"type": "tinyint(1)", "description": "1 = staff manually flagged this serious-condition patient for monitoring."},
+        "monitored_reason": {"type": "text", "description": "Why the patient is under monitoring (nullable)."},
+        "monitored_at": {"type": "datetime", "description": "When the monitoring flag was set (nullable)."},
+        "notes": {"type": "text", "description": "Free-text clinical notes (nullable)."},
+        "created_at": {"type": "datetime", "description": "When the patient record was created."},
+        "updated_at": {"type": "datetime", "description": "Last update time."}
+      }
+    },
+    "v_assessments": {
+      "description": "Heart-disease risk assessments run for registered patients. The raw model inputs and probability JSON blobs are intentionally omitted; only the verdict columns are exposed.",
+      "primary_key": "id",
+      "columns": {
+        "id": {"type": "char(36)", "description": "UUID primary key."},
+        "patient_id": {"type": "char(36)", "description": "FK -> v_patients.id.", "references": "v_patients.id"},
+        "predicted_class": {"type": "int", "description": "Model class 0-3.", "enum": {"0": "No Heart Disease", "1": "Mild Risk / Angina", "2": "Moderate Risk / Coronary Artery Disease", "3": "Severe Risk / Myocardial Infarction"}},
+        "risk_level": {"type": "varchar", "description": "Human label.", "enum": ["No Heart Disease", "Mild Risk", "Moderate Risk", "Severe Risk"]},
+        "disease_name": {"type": "varchar", "description": "Most-likely condition.", "enum": ["None", "Angina", "Coronary Artery Disease", "Myocardial Infarction"]},
+        "confidence": {"type": "float", "description": "Confidence percentage (0-100) for the predicted class."},
+        "estimated_fields": {"type": "json", "description": "Array of cardiac field names that were ESTIMATED rather than measured for this assessment (empty when all were supplied)."},
+        "created_by": {"type": "char(36)", "description": "FK -> v_staff.id of the staff who ran it (nullable).", "references": "v_staff.id"},
+        "created_at": {"type": "datetime", "description": "When the assessment was run."}
+      }
+    }
+  },
+  "relationships": [
+    {"from": "v_assessments.patient_id", "to": "v_patients.id", "kind": "many-to-one"},
+    {"from": "v_assessments.created_by", "to": "v_staff.id", "kind": "many-to-one"},
+    {"from": "v_patients.assigned_doctor_id", "to": "v_staff.id", "kind": "many-to-one", "note": "the referenced staff member has role='doctor'"}
+  ],
+  "hints": [
+    "A patient's CURRENT risk is the most recent v_assessments row by created_at for that patient_id.",
+    "'Worsening' means a patient's latest predicted_class is greater than their previous one.",
+    "'Under monitoring' / 'being watched' = v_patients.is_monitored = 1.",
+    "To list a doctor's patients, join v_patients.assigned_doctor_id = v_staff.id where v_staff.role = 'doctor'."
+  ]
+}

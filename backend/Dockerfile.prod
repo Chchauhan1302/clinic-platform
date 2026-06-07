@@ -1,0 +1,13 @@
+# Production image: no source bind-mount, no --reload, multiple workers.
+# Build:  docker build -f backend/Dockerfile.prod -t clinic-api:prod ./backend
+# Run:    docker run -p 8000:8000 --env-file backend/.env clinic-api:prod
+# Set ALLOWED_ORIGINS in the environment to your deployed frontend origin(s).
+FROM python:3.11-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y gcc default-libmysqlclient-dev && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+EXPOSE 8000
+# No --reload in production; run a few workers for concurrency.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
