@@ -54,6 +54,11 @@ def patient_assessments(
             "disease_name": a.disease_name,
             "confidence": a.confidence,
             "predicted_class": a.predicted_class,
+            "estimated_fields": a.estimated_fields or [],
+            # Provenance was stamped into inputs["_provenance"] at lead conversion.
+            # Surface it so the UI can flag proxied/estimated assessments. Plain
+            # clinical assessments simply won't have this key (provenance = None).
+            "provenance": (a.inputs or {}).get("_provenance"),
             "created_at": a.created_at,
         }
         for a in rows

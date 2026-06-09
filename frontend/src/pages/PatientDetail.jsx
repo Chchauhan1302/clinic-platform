@@ -6,6 +6,7 @@ import CheckupField from "../components/CheckupField";
 import Skeleton from "../components/Skeleton";
 import { useToast } from "../components/Toast";
 import { STEPS, initialFromPatient, INITIAL_PUBLIC, toPayload } from "../services/checkupFields";
+import authService from "../services/authService";
 
 const STATUSES = ["outpatient", "admitted", "discharged", "deceased"];
 const isEmpty = (v) => v === "" || v === null || v === undefined;
@@ -31,6 +32,7 @@ export default function PatientDetail() {
   const [showMissing, setShowMissing] = useState(false);
   const [assessResult, setAssessResult] = useState(null);
   const [assessing, setAssessing] = useState(false);
+  const [history, setHistory] = useState([]);
 
   const load = () => {
     apiClient.get(`/api/patients/${id}`)
@@ -41,6 +43,16 @@ export default function PatientDetail() {
       .catch((err) => setError(err.response?.data?.detail || "Could not load patient."));
   };
   useEffect(() => { load(); /* eslint-disable-next-line */ }, [id]);
+
+  // Assessment history is only available via the doctor endpoint (ownership-scoped).
+  // For non-doctor roles this is skipped and the history panel won't render.
+  useEffect(() => {
+    if (authService.getRole() !== "doctor") return;
+    apiClient
+      .get(`/api/doctor/patients/${id}/assessments`)
+      .then((res) => setHistory(res.data || []))
+      .catch(() => setHistory([])); // not assigned / not a doctor → no history
+  }, [id]);
 
   const updateField = async (patch) => {
     setSavingStatus(true);
@@ -305,6 +317,62 @@ export default function PatientDetail() {
           </div>
         )}
       </div>
+
+      {history.length > 0 && (
+        <div className="card mt-5 p-5">
+          <h3 className="mb-3 text-sm font-semibold text-slate-800">Assessment history</h3>
+          <ul className="space-y-3">
+            {history.map((a) => {
+              const isPublic = a.provenance?.derived_from === "public_screening";
+              return (
+                <li
+                  key={a.assessment_id}
+                  className="rounded-lg border border-slate-200 px-4 py-3"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <span className="text-sm font-semibold text-slate-800">
+                        {a.risk_level}
+                      </span>
+                      {a.disease_name && (
+                        <span className="ml-2 text-sm text-slate-500">{a.disease_name}</span>
+                      )}
+                    </div>
+                    <span className="text-xs text-slate-400">
+                      {a.created_at ? new Date(a.created_at).toLocaleDateString() : ""}
+                    </span>
+                  </div>
+
+                  {typeof a.confidence === "number" && (
+                    <p className="mt-1 text-xs text-slate-500">
+                      Confidence: {a.confidence}%
+                    </p>
+                  )}
+
+                  {/* Provenance badge — flags assessments NOT built from measured data */}
+                  {isPublic && (
+                    <div className="mt-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800 ring-1 ring-amber-200">
+                      <span className="font-semibold">Derived from public screening.</span>{" "}
+                      Several clinical fields were proxied or estimated, not measured
+                      {a.provenance?.proxied_fields?.length
+                        ? ` (${a.provenance.proxied_fields.join(", ")})`
+                        : ""}
+                      . Re-assess with real values before relying on this result.
+                    </div>
+                  )}
+
+                  {/* Also surface estimated cardiac fields for any assessment */}
+                  {!isPublic && a.estimated_fields?.length > 0 && (
+                    <p className="mt-2 text-xs text-slate-500">
+                      Estimated fields: {a.estimated_fields.join(", ")}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
 
       {patient.notes && (
         <div className="card mt-5 p-5">

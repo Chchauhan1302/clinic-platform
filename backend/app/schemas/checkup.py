@@ -88,6 +88,7 @@ class PublicCheckupResult(BaseModel):
     risk_tier: int            # 0=Low, 1=Medium, 2=High
     risk_label: str           # "Low risk" / "Medium risk" / "High risk"
     risk_probability: float   # calibrated P(cardiovascular disease)
+    borderline: bool = False  # True when the probability sits near a tier cut-point
     recommended_action: str
     department_contact: DepartmentContact
     advice: str               # route-generated contextual message

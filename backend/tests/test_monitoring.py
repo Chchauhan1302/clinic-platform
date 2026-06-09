@@ -50,3 +50,41 @@ def test_admin_monitoring_lists_manually_flagged_patient(client, assistant_token
 def test_monitor_missing_patient_404(client, assistant_token):
     res = client.post("/api/patients/does-not-exist/monitor", json={"monitored": True}, headers=_auth(assistant_token))
     assert res.status_code == 404
+
+
+def test_monitoring_uses_constant_queries_no_n_plus_1(db):
+    """Regression guard: flag_worsening_patients must NOT issue one query per
+    patient. With many patients it should stay at a small constant query count."""
+    import datetime
+    from sqlalchemy import event
+    from app.models.db_models import Patient, Assessment, User
+    from app.services.monitoring import flag_worsening_patients
+
+    doc = User(email="qc@t.com", full_name="QC", password_hash="x", role="doctor")
+    db.add(doc); db.commit()
+    for i in range(15):
+        p = Patient(full_name=f"QC{i}", assigned_doctor_id=doc.id)
+        db.add(p); db.commit()
+        db.add(Assessment(patient_id=p.id, inputs={}, predicted_class=1, risk_level="Low",
+                          created_at=datetime.datetime(2024, 1, 1)))
+        db.add(Assessment(patient_id=p.id, inputs={}, predicted_class=3, risk_level="High",
+                          created_at=datetime.datetime(2024, 2, 1)))
+        db.commit()
+
+    count = {"n": 0}
+
+    def _count(conn, cur, stmt, params, ctx, many):
+        if stmt.strip().upper().startswith("SELECT"):
+            count["n"] += 1
+
+    # Listen on the engine THIS session is actually bound to (the test engine in
+    # conftest), not app.database.engine — otherwise the counter sees no queries.
+    bind = db.get_bind()
+    event.listen(bind, "before_cursor_execute", _count)
+    try:
+        result = flag_worsening_patients(db, doctor_id=doc.id)
+    finally:
+        event.remove(bind, "before_cursor_execute", _count)
+
+    assert len(result) == 15            # all 15 worsened
+    assert count["n"] <= 4              # constant, NOT ~16 (would be N+1)

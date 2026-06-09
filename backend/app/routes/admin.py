@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.dependencies.auth import require_role
-from app.models.db_models import User, Patient, Lead, Assessment
+from app.models.db_models import User, Patient, Lead, Assessment, AuditLog
 from app.schemas.auth import CreateStaffRequest
 from app.schemas.patient import PatientOut
 from app.schemas.lead import LeadOut
@@ -148,3 +148,32 @@ def monitoring_all(
         "monitored": monitored_patients(db, doctor_id=None),   # manually flagged
         "flagged": flag_worsening_patients(db, doctor_id=None),  # auto worsening-risk
     }
+
+
+@router.get("/audit")
+def list_audit(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    target_id: str | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("admin")),
+):
+    """Recent audit entries (admin only). Optionally filter by target_id to answer
+    'who accessed patient X?'. Returns metadata only — no patient PII."""
+    q = db.query(AuditLog)
+    if target_id:
+        q = q.filter(AuditLog.target_id == target_id)
+    rows = q.order_by(AuditLog.created_at.desc()).offset(offset).limit(limit).all()
+    return [
+        {
+            "id": r.id,
+            "actor_id": r.actor_id,
+            "actor_role": r.actor_role,
+            "action": r.action,
+            "target_type": r.target_type,
+            "target_id": r.target_id,
+            "ip_address": r.ip_address,
+            "created_at": r.created_at,
+        }
+        for r in rows
+    ]

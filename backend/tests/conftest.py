@@ -105,7 +105,7 @@ MOCK_PREDICTION = {
 # Public model mock (predict_public()) — used by public checkup tests
 MOCK_PUBLIC_PREDICTION = {
     "risk_tier": 1, "risk_label": "Medium risk",
-    "risk_probability": 0.42,
+    "risk_probability": 0.42, "borderline": False,
     "recommended_action": "Consider scheduling a checkup with your GP.",
     "estimated_fields": [],
 }

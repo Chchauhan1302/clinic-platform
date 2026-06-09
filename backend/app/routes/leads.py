@@ -1,12 +1,23 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.dependencies.auth import require_role
 from app.models.db_models import Lead, Patient, Assessment, User
 from app.schemas.lead import LeadOut
 from app.services import ml_service
+from app.services.audit import record_audit
 
 router = APIRouter(prefix="/api/leads", tags=["leads"])
+
+
+# ── Public→clinical proxy constants (CLINICAL ASSUMPTIONS, not learned) ───────
+# The public screener collects banded/lifestyle inputs; the clinical model needs
+# concrete values. These map the public bands onto representative clinical figures.
+# They are hand-chosen and conservative; surfaced here so they can be reviewed and
+# revised in one place rather than buried in a function body.
+CHOL_BAND_TO_MGDL   = {1: 185.0, 2: 220.0, 3: 270.0}  # cholesterol band → mg/dl
+GLUC_BAND_TO_FBS    = {1: 0, 2: 0, 3: 1}              # glucose band → fasting-sugar>120 flag
+_THALACH_AGE_FACTOR = 0.82                            # fraction of (220-age) max HR assumed
 
 
 def _public_inputs_to_clinical(pub: dict) -> dict:
@@ -15,15 +26,22 @@ def _public_inputs_to_clinical(pub: dict) -> dict:
     Direct mappings where available; the 6 optional cardiac fields are left None
     so ml_service._impute_optional() estimates them from the overall risk score.
     This preserves the 'don't assume normal' rule from the clinical model.
+
+    IMPORTANT — the constants below are CLINICAL ASSUMPTIONS, not learned values.
+    The public screening form does not collect these fields, so they are proxied.
+    They are intentionally centralised and named so a clinician or reviewer can
+    audit exactly what was assumed. Any assessment produced from this mapping is
+    tagged with `derived_from="public_screening"` so it is never mistaken for one
+    built from measured clinical data.
     """
     # cholesterol_band 1=normal, 2=above, 3=well above → chol proxy (mg/dl)
-    chol_proxy = {1: 185.0, 2: 220.0, 3: 270.0}
+    chol_proxy = CHOL_BAND_TO_MGDL
     # glucose_band 1=normal, 2=above, 3=well above → fasting sugar >120? (fbs)
-    fbs_proxy  = {1: 0, 2: 0, 3: 1}
+    fbs_proxy  = GLUC_BAND_TO_FBS
 
     age = float(pub.get("age") or 50)
-    # Age-predicted max heart rate with a conservative 18% reduction
-    thalach = max(60, int(0.82 * (220 - age)))
+    # Age-predicted max heart rate with a conservative reduction (see PROXY note).
+    thalach = max(60, int(_THALACH_AGE_FACTOR * (220 - age)))
 
     if pub.get("height_cm") and pub.get("weight_kg"):
         bmi = round(float(pub["weight_kg"]) / (float(pub["height_cm"]) / 100) ** 2, 1)
@@ -69,6 +87,7 @@ def list_leads(
 @router.post("/{lead_id}/convert")
 def convert_lead(
     lead_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_role("assistant")),
 ):
@@ -104,13 +123,34 @@ def convert_lead(
             # old 21-feature schema has 'cp'. Map accordingly.
             if "systolic_bp" in inputs:
                 clinical = _public_inputs_to_clinical(inputs)
+                derived_from = "public_screening"
             else:
                 clinical = inputs
+                derived_from = "clinical_input"
 
             result = ml_service.predict(clinical)
+
+            # Provenance: record HOW this first assessment was built so a clinician
+            # never mistakes proxied screening values for measured clinical data.
+            # Stored inside the inputs JSON (no schema migration needed). For public
+            # screenings, the proxied/estimated fields are explicitly listed.
+            stored_inputs = dict(clinical)
+            stored_inputs["_provenance"] = {
+                "derived_from": derived_from,
+                "proxied_fields": (
+                    ["cp", "chol", "fbs", "thalach"] if derived_from == "public_screening" else []
+                ),
+                "estimated_fields": result.get("estimated_fields", []),
+                "note": (
+                    "Built from a public self-checkup; several clinical fields were "
+                    "proxied or estimated, not measured. Re-assess with real values."
+                    if derived_from == "public_screening" else ""
+                ),
+            }
+
             db.add(Assessment(
                 patient_id=patient.id,
-                inputs=clinical,
+                inputs=stored_inputs,
                 predicted_class=result["predicted_class"],
                 risk_level=result["risk_level"],
                 disease_name=result["disease_name"],
@@ -127,4 +167,5 @@ def convert_lead(
     lead.converted_patient_id = patient.id
     db.commit()
     db.refresh(patient)
+    record_audit(db, user, "lead.convert", "patient", patient.id, request)
     return {"patient_id": patient.id, "full_name": patient.full_name}

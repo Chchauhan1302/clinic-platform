@@ -111,3 +111,22 @@ class Lead(Base):
     # Set when an assistant/admin onboards this lead — traces which patient it became.
     converted_patient_id = Column(String(36), ForeignKey("patients.id"), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
+
+class AuditLog(Base):
+    """Immutable record of who accessed or modified patient-identifiable data.
+
+    Stores METADATA only — never patient names, contact details, or assessment
+    inputs — so the audit trail does not become a second store of PII. Each row
+    answers: who (actor), what (action), which record (target), when, from where.
+    """
+    __tablename__ = "audit_logs"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    actor_id = Column(String(36), ForeignKey("users.id"), nullable=True, index=True)
+    actor_role = Column(String(20), nullable=True)   # snapshot of role at action time
+    action = Column(String(50), nullable=False, index=True)  # e.g. "patient.view"
+    target_type = Column(String(30), nullable=True)  # "patient" | "assessment" | "lead" | "user"
+    target_id = Column(String(36), nullable=True, index=True)
+    ip_address = Column(String(64), nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), index=True)

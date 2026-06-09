@@ -44,6 +44,13 @@ PUBLIC_FEATURE_COLUMNS = [
 _PUBLIC_TIER_LOW_MAX = 0.30   # P < 0.30  → tier 0 (Low)
 _PUBLIC_TIER_MED_MAX = 0.55   # P < 0.55  → tier 1 (Medium); ≥ 0.55 → tier 2 (High)
 
+# How close to a cut-point counts as "borderline". A probability within this band
+# of either threshold is flagged so the UI can be honest that the patient sits near
+# a tier boundary, instead of presenting a hard tier with false confidence. This is
+# only meaningful BECAUSE the model is calibrated — the probability is trustworthy
+# enough to reason about its distance from the cut-point.
+_PUBLIC_TIER_BORDERLINE_BAND = 0.05
+
 PUBLIC_TIER_LABELS = {0: "Low risk", 1: "Medium risk", 2: "High risk"}
 PUBLIC_TIER_ACTIONS = {
     0: ("Your risk indicators look healthy. Keep up your lifestyle and schedule "
@@ -158,10 +165,20 @@ def predict_public(inputs: dict) -> dict:
     else:
         tier = 2
 
+    # Honesty signal: is this probability sitting near a tier cut-point? If so the
+    # tier could flip with a small change in inputs, and the UI should say so rather
+    # than imply a hard boundary. Distance to the nearest active cut-point:
+    dist_to_cut = min(
+        abs(prob - _PUBLIC_TIER_LOW_MAX),
+        abs(prob - _PUBLIC_TIER_MED_MAX),
+    )
+    borderline = dist_to_cut <= _PUBLIC_TIER_BORDERLINE_BAND
+
     return {
         "risk_tier":          tier,
         "risk_label":         PUBLIC_TIER_LABELS[tier],
         "risk_probability":   round(prob, 4),
+        "borderline":         borderline,
         "recommended_action": PUBLIC_TIER_ACTIONS[tier],
         "estimated_fields":   [],
     }

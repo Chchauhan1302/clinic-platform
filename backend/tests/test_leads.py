@@ -84,3 +84,53 @@ def test_convert_maps_public_inputs_to_clinical(client, assistant_token):
     # Mapping must have translated systolic_bp → trestbps (clinical schema)
     assert "trestbps" in captured["inputs"]
     assert "systolic_bp" not in captured["inputs"]
+
+
+def test_convert_tags_public_screening_provenance(client, db, assistant_token):
+    """A converted public lead's first assessment must be tagged as derived from
+    a public screening, so proxied values aren't mistaken for measured ones."""
+    _make_lead(client, "Provenance Test")
+    lead_id = client.get("/api/leads", headers=_auth(assistant_token)).json()[0]["id"]
+
+    with patch("app.routes.leads.ml_service.predict", return_value=MOCK_PREDICTION):
+        res = client.post(f"/api/leads/{lead_id}/convert", headers=_auth(assistant_token))
+    assert res.status_code == 200
+    patient_id = res.json()["patient_id"]
+
+    from app.models.db_models import Assessment
+    a = db.query(Assessment).filter(Assessment.patient_id == patient_id).first()
+    assert a is not None
+    prov = a.inputs.get("_provenance")
+    assert prov is not None
+    assert prov["derived_from"] == "public_screening"
+    assert "cp" in prov["proxied_fields"]
+
+
+def test_doctor_endpoint_surfaces_provenance(
+    client, db, assistant_token, admin_token, doctor_token, doctor_user
+):
+    """The doctor assessments endpoint must surface the public-screening provenance
+    (and estimated_fields) so the patient-detail UI can badge proxied assessments."""
+    _make_lead(client, "Endpoint Provenance")
+    lead_id = client.get("/api/leads", headers=_auth(assistant_token)).json()[0]["id"]
+    with patch("app.routes.leads.ml_service.predict", return_value=MOCK_PREDICTION):
+        patient_id = client.post(
+            f"/api/leads/{lead_id}/convert", headers=_auth(assistant_token)
+        ).json()["patient_id"]
+
+    # Admin assigns the new patient to the doctor so the (ownership-scoped) doctor
+    # endpoint returns it.
+    client.post(
+        f"/api/admin/patients/{patient_id}/assign?doctor_id={doctor_user.id}",
+        headers=_auth(admin_token),
+    )
+
+    rows = client.get(
+        f"/api/doctor/patients/{patient_id}/assessments", headers=_auth(doctor_token)
+    ).json()
+    assert len(rows) == 1
+    prov = rows[0]["provenance"]
+    assert prov is not None
+    assert prov["derived_from"] == "public_screening"
+    assert "cp" in prov["proxied_fields"]
+    assert "estimated_fields" in rows[0]

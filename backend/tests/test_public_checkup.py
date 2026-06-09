@@ -63,3 +63,38 @@ def test_public_checkup_returns_tier_shape(client):
     # Must NOT contain old clinical-model fields
     assert "predicted_class" not in body
     assert "disease_name" not in body
+
+
+def test_borderline_flag_passes_through(client):
+    # A probability near a cut-point should surface borderline=True to the client.
+    mock = {**MOCK_PUBLIC_PREDICTION, "borderline": True}
+    with patch("app.routes.public.ml_service.predict_public", return_value=mock):
+        res = client.post("/api/public/checkup", json=SAMPLE_PUBLIC_CHECKUP)
+    assert res.status_code == 200
+    assert res.json()["borderline"] is True
+
+
+def test_predict_public_borderline_logic():
+    # Unit-test the tier/borderline math without loading the real .pkl model.
+    from app.services import ml_service as ms
+
+    class _FakeModel:
+        def __init__(self, p): self._p = p
+        def predict_proba(self, X): return [[1 - self._p, self._p]]
+
+    class _FakeScaler:
+        def transform(self, X): return X
+
+    sample = {c: 0 for c in ms.PUBLIC_FEATURE_COLUMNS}
+
+    # 0.31 is just above the 0.30 Low cut-point → Medium tier, borderline True
+    ms._public_model, ms._public_scaler = _FakeModel(0.31), _FakeScaler()
+    out = ms.predict_public(sample)
+    assert out["risk_tier"] == 1 and out["borderline"] is True
+
+    # 0.42 is comfortably mid-Medium → not borderline
+    ms._public_model, ms._public_scaler = _FakeModel(0.42), _FakeScaler()
+    out = ms.predict_public(sample)
+    assert out["risk_tier"] == 1 and out["borderline"] is False
+
+    ms._public_model = ms._public_scaler = None  # reset singletons

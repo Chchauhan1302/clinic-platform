@@ -64,6 +64,15 @@ export function PublicRiskResult({ result }) {
           </div>
         </div>
 
+        {/* Borderline honesty notice */}
+        {result.borderline && (
+          <div className="mt-4 rounded-lg bg-slate-50 px-4 py-3 text-sm text-slate-600 ring-1 ring-slate-200">
+            <span className="font-semibold text-slate-700">Note:</span> your result sits
+            close to a risk-tier boundary, so it could shift with small changes in your
+            inputs. Treat the tier as approximate and consider a professional checkup.
+          </div>
+        )}
+
         {/* Recommended action */}
         {result.recommended_action && (
           <div className="mt-5">
