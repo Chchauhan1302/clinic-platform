@@ -1,5 +1,5 @@
 from unittest.mock import patch
-from tests.conftest import SAMPLE_CHECKUP, MOCK_PREDICTION
+from tests.conftest import SAMPLE_PUBLIC_CHECKUP, MOCK_PREDICTION
 
 
 def _auth(t):
@@ -10,8 +10,8 @@ def _make_lead(client, name="Lead Person"):
     return client.post("/api/public/lead", json={
         "consented": True, "contact_name": name, "contact_phone": "99999",
         "contact_email": "lead@example.com",
-        "predicted_class": 2, "risk_level": "Moderate Risk", "disease_name": "CAD",
-        "confidence": 70.0, "inputs": SAMPLE_CHECKUP,
+        "predicted_class": 1, "risk_level": "Medium risk",
+        "confidence": 42.0, "inputs": SAMPLE_PUBLIC_CHECKUP,
     })
 
 
@@ -65,3 +65,22 @@ def test_convert_records_patient_trace(client, assistant_token):
         conv = client.post(f"/api/leads/{lead_id}/convert", headers=_auth(assistant_token)).json()
     updated = client.get("/api/leads", headers=_auth(assistant_token)).json()[0]
     assert updated["converted_patient_id"] == conv["patient_id"]
+
+
+def test_convert_maps_public_inputs_to_clinical(client, assistant_token):
+    """Conversion of a new-format public lead must call the clinical model (not crash)."""
+    _make_lead(client, "Mapper Test")
+    lead_id = client.get("/api/leads", headers=_auth(assistant_token)).json()[0]["id"]
+
+    captured = {}
+
+    def mock_predict(inputs):
+        captured["inputs"] = inputs
+        return MOCK_PREDICTION
+
+    with patch("app.routes.leads.ml_service.predict", side_effect=mock_predict):
+        res = client.post(f"/api/leads/{lead_id}/convert", headers=_auth(assistant_token))
+    assert res.status_code == 200
+    # Mapping must have translated systolic_bp → trestbps (clinical schema)
+    assert "trestbps" in captured["inputs"]
+    assert "systolic_bp" not in captured["inputs"]

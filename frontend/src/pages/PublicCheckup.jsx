@@ -1,14 +1,11 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import apiClient from "../services/apiClient";
-import RiskResult from "../components/RiskResult";
+import { PublicRiskResult } from "../components/RiskResult";
 import DepartmentContact from "../components/DepartmentContact";
 import Brand, { HeartIcon } from "../components/Brand";
 import CheckupField from "../components/CheckupField";
-import { STEPS, INITIAL_PUBLIC, toPayload } from "../services/checkupFields";
-
-// The public model is cardiac-free, so the public wizard skips the clinical-only step.
-const PUBLIC_STEPS = STEPS.filter((s) => !s.clinicalOnly);
+import { PUBLIC_STEPS, PUBLIC_INITIAL, toPublicPayload } from "../services/checkupFields";
 
 const isEmpty = (v) => v === "" || v === null || v === undefined;
 const stepDone = (s, form) => s.fields.filter((f) => !f.optional).every((f) => !isEmpty(form[f.key]));
@@ -16,7 +13,6 @@ const stepDone = (s, form) => s.fields.filter((f) => !f.optional).every((f) => !
 function PageShell({ children }) {
   return (
     <div className="min-h-screen">
-      {/* top bar */}
       <header className="border-b border-slate-200 bg-white/80 backdrop-blur">
         <div className="mx-auto flex h-16 max-w-3xl items-center justify-between px-4">
           <Brand />
@@ -30,7 +26,7 @@ function PageShell({ children }) {
 
 export default function PublicCheckup() {
   const [step, setStep] = useState(0);
-  const [form, setForm] = useState(INITIAL_PUBLIC);
+  const [form, setForm] = useState(PUBLIC_INITIAL);
   const [showMissing, setShowMissing] = useState(false);
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -65,7 +61,7 @@ export default function PublicCheckup() {
     setLoading(true);
     setError("");
     try {
-      const res = await apiClient.post("/api/public/checkup", toPayload(form));
+      const res = await apiClient.post("/api/public/checkup", toPublicPayload(form));
       setResult(res.data);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
@@ -83,11 +79,11 @@ export default function PublicCheckup() {
         contact_name: lead.contact_name || null,
         contact_phone: lead.contact_phone || null,
         contact_email: lead.contact_email || null,
-        predicted_class: result.predicted_class,
-        risk_level: result.risk_level,
-        disease_name: result.disease_name,
-        confidence: result.confidence,
-        inputs: toPayload(form),
+        // Map tier result to the lead schema
+        predicted_class: result.risk_tier,
+        risk_level: result.risk_label,
+        confidence: Math.round(result.risk_probability * 100),
+        inputs: toPublicPayload(form),
       });
       setLeadMsg("Thank you — the clinic will reach out to you.");
     } catch (err) {
@@ -98,7 +94,7 @@ export default function PublicCheckup() {
   const restart = () => {
     setResult(null);
     setStep(0);
-    setForm(INITIAL_PUBLIC);
+    setForm(PUBLIC_INITIAL);
     setShowMissing(false);
     setConsent(false);
     setLead({ contact_name: "", contact_phone: "", contact_email: "" });
@@ -111,9 +107,11 @@ export default function PublicCheckup() {
       <PageShell>
         <div className="mx-auto max-w-2xl px-4 py-8">
           <h1 className="mb-1 text-2xl font-bold">Your heart health result</h1>
-          <p className="mb-5 text-sm text-slate-500">Informational only — this is not a medical diagnosis.</p>
+          <p className="mb-5 text-sm text-slate-500">
+            Informational only — this is a population risk estimate, not a medical diagnosis.
+          </p>
 
-          <RiskResult result={result} />
+          <PublicRiskResult result={result} />
 
           <div className="mt-6">
             <DepartmentContact contact={result.department_contact} />
@@ -166,11 +164,11 @@ export default function PublicCheckup() {
           </span>
           <h1 className="mt-4 text-3xl font-extrabold text-slate-900">Free heart health self-checkup</h1>
           <p className="mx-auto mt-2 max-w-xl text-slate-600">
-            Answer a few questions and get an instant, easy-to-read estimate of your heart health.
+            Answer a few questions and get an instant, colour-coded estimate of your cardiovascular risk.
             No account needed — takes about a minute.
           </p>
           <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-xs">
-            {[["bg-emerald-500", "Healthy"], ["bg-amber-500", "Borderline"], ["bg-brand-500", "Outside healthy range"]].map(([c, l]) => (
+            {[["bg-emerald-500", "Low risk"], ["bg-amber-500", "Medium risk"], ["bg-brand-500", "High risk"]].map(([c, l]) => (
               <span key={l} className="inline-flex items-center gap-1.5 rounded-full bg-white px-3 py-1 ring-1 ring-slate-200">
                 <span className={`h-2 w-2 rounded-full ${c}`} /> {l}
               </span>
@@ -183,7 +181,7 @@ export default function PublicCheckup() {
         {/* Stepper */}
         <div className="mb-6 flex items-center">
           {PUBLIC_STEPS.map((s, i) => {
-            const done = i < step;
+            const done   = i < step;
             const active = i === step;
             return (
               <div key={s.title} className="flex flex-1 items-center last:flex-none">
@@ -218,7 +216,7 @@ export default function PublicCheckup() {
           <h2 className="mb-5 text-lg font-semibold">{current.title}</h2>
           <div className="grid gap-5 sm:grid-cols-2">
             {current.fields.map((f) => (
-              <div key={f.key} className={f.type === "select" && f.options.length > 4 ? "sm:col-span-2" : ""}>
+              <div key={f.key} className={f.type === "select" && f.options?.length > 4 ? "sm:col-span-2" : ""}>
                 <CheckupField field={f} value={form[f.key]} onChange={set(f.key)} showMissing={showMissing} />
               </div>
             ))}

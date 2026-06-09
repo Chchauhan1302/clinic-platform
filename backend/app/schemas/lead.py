@@ -8,11 +8,13 @@ class LeadCreate(BaseModel):
     contact_name: Optional[str] = None
     contact_phone: Optional[str] = None
     contact_email: Optional[EmailStr] = None
-    # the checkup result to attach
+    # Result fields — use tier semantics for new public leads:
+    # predicted_class = risk_tier (0/1/2), risk_level = tier label,
+    # disease_name = "" (no disease label in tier model), confidence = probability * 100
     predicted_class: int
     risk_level: str
-    disease_name: str
-    confidence: float
+    disease_name: str = ""
+    confidence: float = 0.0
     inputs: dict
 
 

@@ -11,12 +11,14 @@ A cardiology clinic platform built on top of the existing heart‑disease predic
 
 ## What it does
 
-- **Public self‑checkup** (no login): anyone answers ~15 plain‑language questions and
-  gets a colour‑coded heart‑risk result (from a **cardiac‑free model** that doesn't need
-  ECG/angiogram numbers) plus the cardiology department's contact info (including a
-  prominent **emergency number**), and may *optionally* consent to be saved as a **lead**
-  for staff follow‑up. Nothing is stored without consent. Staff assessments use the full
-  21‑feature clinical model.
+- **Public self‑checkup** (no login): anyone answers ~11 obtainable questions (age, sex,
+  height/weight, blood pressure, cholesterol & glucose bands, lifestyle) and gets a
+  colour‑coded **Low/Medium/High risk tier** with a calibrated probability — from a
+  **risk‑factor screener** (Framingham/ASCVD‑style) trained on the real ~70k‑row Kaggle
+  Cardiovascular dataset, **not** a diagnosis and never naming a disease. They also get the
+  cardiology department's contact info (including a prominent **emergency number**), and may
+  *optionally* consent to be saved as a **lead** for staff follow‑up. Nothing is stored
+  without consent. Staff assessments use the separate full 21‑feature clinical model.
 - **Staff area** (login) with three roles:
 
 | Role | Capabilities |
@@ -51,7 +53,8 @@ docker-compose up --build
 
 - Frontend: http://localhost:3000
 - Backend API + docs: http://localhost:8000/docs
-- MySQL: localhost:3306 (`clinic_app` / `clinic_pass`, db `clinicdb`)
+- MySQL: localhost:**3307** (`clinic_app` / `clinic_pass`, db `clinicdb`) — host port is
+  remapped from container `3306` because a local `mysqld` commonly already owns 3306
 
 > Both models in `backend/app/ml/` are **git‑ignored** (`*.pkl`). Copy the clinical
 > `heart_disease_multiclass_model.pkl` in from the heart‑disease project, and generate the

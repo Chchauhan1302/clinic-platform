@@ -5,6 +5,87 @@ const STYLES = {
   3: { ring: "ring-brand-200", bg: "bg-brand-50", text: "text-brand-700", bar: "bg-brand-500", dot: "bg-brand-500" },
 };
 
+const PUBLIC_TIER_STYLES = {
+  0: { ring: "ring-emerald-200", bg: "bg-emerald-50", text: "text-emerald-700", bar: "bg-emerald-500" },
+  1: { ring: "ring-amber-200",   bg: "bg-amber-50",   text: "text-amber-700",   bar: "bg-amber-500"   },
+  2: { ring: "ring-brand-200",   bg: "bg-brand-50",   text: "text-brand-700",   bar: "bg-brand-500"   },
+};
+
+const HeartSvg = () => (
+  <svg viewBox="0 0 24 24" fill="currentColor" className="h-6 w-6" aria-hidden="true">
+    <path d="M12 21s-6.7-4.35-9.33-8.07C1.1 10.7 1.6 7.6 4 6.1c1.9-1.2 4.2-.6 5.4 1L12 9.8l2.6-2.7c1.2-1.6 3.5-2.2 5.4-1 2.4 1.5 2.9 4.6 1.33 6.83C18.7 16.65 12 21 12 21z" />
+  </svg>
+);
+
+/**
+ * Tier-based result for the public cardiovascular risk screener.
+ * Shows Low / Medium / High + calibrated probability bar + recommended action.
+ */
+export function PublicRiskResult({ result }) {
+  if (!result) return null;
+  const s   = PUBLIC_TIER_STYLES[result.risk_tier] ?? PUBLIC_TIER_STYLES[0];
+  const pct = Math.round(result.risk_probability * 100);
+
+  return (
+    <div className={`card overflow-hidden ring-1 ${s.ring}`}>
+      {/* Tier header */}
+      <div className={`${s.bg} px-6 py-5`}>
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <span className={`grid h-11 w-11 place-items-center rounded-xl ${s.bar} text-white`}>
+              <HeartSvg />
+            </span>
+            <div>
+              <h2 className={`text-xl font-bold ${s.text}`}>{result.risk_label}</h2>
+              <p className="text-sm text-slate-500">Cardiovascular risk estimate</p>
+            </div>
+          </div>
+          <div className="text-right">
+            <div className={`text-2xl font-bold ${s.text}`}>{pct}%</div>
+            <div className="text-xs text-slate-500">risk probability</div>
+          </div>
+        </div>
+      </div>
+
+      <div className="px-6 py-5">
+        {/* Probability bar with tier markers */}
+        <div>
+          <div className="mb-1 flex justify-between text-xs">
+            <span className="text-slate-500">Risk probability</span>
+            <span className="font-semibold text-slate-800">{pct}%</span>
+          </div>
+          <div className="relative h-3 w-full overflow-hidden rounded-full bg-slate-100">
+            <div className={`h-full rounded-full transition-all ${s.bar}`} style={{ width: `${pct}%` }} />
+          </div>
+          <div className="mt-1 flex justify-between text-xs text-slate-400">
+            <span>0%</span>
+            <span>Low · Medium · High</span>
+            <span>100%</span>
+          </div>
+        </div>
+
+        {/* Recommended action */}
+        {result.recommended_action && (
+          <div className="mt-5">
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">Recommended action</p>
+            <p className="mt-1.5 text-sm leading-relaxed text-slate-700">{result.recommended_action}</p>
+          </div>
+        )}
+
+        {/* Route-generated advice */}
+        {result.advice && result.advice !== result.recommended_action && (
+          <p className="mt-4 border-t border-slate-100 pt-4 text-sm text-slate-600">{result.advice}</p>
+        )}
+
+        <p className="mt-5 text-xs italic text-slate-400">
+          Based on ~70,000 real patients (Kaggle Cardiovascular Disease dataset).
+          This is a population risk estimate — not a diagnosis.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 // Human-readable names for the model's 4 output classes (0-3).
 const CLASS_LABELS = {
   0: "No heart disease",
@@ -40,9 +121,7 @@ export default function RiskResult({ result }) {
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <span className={`grid h-11 w-11 place-items-center rounded-xl ${s.bar} text-white`}>
-              <svg viewBox="0 0 24 24" fill="currentColor" className="h-6 w-6" aria-hidden="true">
-                <path d="M12 21s-6.7-4.35-9.33-8.07C1.1 10.7 1.6 7.6 4 6.1c1.9-1.2 4.2-.6 5.4 1L12 9.8l2.6-2.7c1.2-1.6 3.5-2.2 5.4-1 2.4 1.5 2.9 4.6 1.33 6.83C18.7 16.65 12 21 12 21z" />
-              </svg>
+              <HeartSvg />
             </span>
             <div>
               <h2 className={`text-xl font-bold ${s.text}`}>{result.risk_level}</h2>

@@ -9,6 +9,52 @@ from app.services import ml_service
 router = APIRouter(prefix="/api/leads", tags=["leads"])
 
 
+def _public_inputs_to_clinical(pub: dict) -> dict:
+    """Map new public-format inputs (10 features) to the 21-feature clinical schema.
+
+    Direct mappings where available; the 6 optional cardiac fields are left None
+    so ml_service._impute_optional() estimates them from the overall risk score.
+    This preserves the 'don't assume normal' rule from the clinical model.
+    """
+    # cholesterol_band 1=normal, 2=above, 3=well above → chol proxy (mg/dl)
+    chol_proxy = {1: 185.0, 2: 220.0, 3: 270.0}
+    # glucose_band 1=normal, 2=above, 3=well above → fasting sugar >120? (fbs)
+    fbs_proxy  = {1: 0, 2: 0, 3: 1}
+
+    age = float(pub.get("age") or 50)
+    # Age-predicted max heart rate with a conservative 18% reduction
+    thalach = max(60, int(0.82 * (220 - age)))
+
+    if pub.get("height_cm") and pub.get("weight_kg"):
+        bmi = round(float(pub["weight_kg"]) / (float(pub["height_cm"]) / 100) ** 2, 1)
+    else:
+        bmi = float(pub.get("bmi") or 25.0)
+
+    return {
+        "age":                  age,
+        "sex":                  int(pub.get("sex") or 0),
+        "cp":                   4,   # asymptomatic — no chest-pain info in public form
+        "trestbps":             float(pub.get("systolic_bp") or 120.0),
+        "chol":                 chol_proxy.get(pub.get("cholesterol_band"), 200.0),
+        "fbs":                  fbs_proxy.get(pub.get("glucose_band"), 0),
+        "restecg":              None,   # estimated by _impute_optional
+        "thalach":              thalach,
+        "exang":                None,   # estimated by _impute_optional
+        "oldpeak":              None,   # estimated by _impute_optional
+        "slope":                None,   # estimated by _impute_optional
+        "ca":                   None,   # estimated by _impute_optional
+        "thal":                 None,   # estimated by _impute_optional
+        "smoking_status":       20.0 if pub.get("smoker") else 0.0,
+        "alcohol_consumption":  7.0  if pub.get("alcohol") else 0.0,
+        "physical_activity":    3.0  if pub.get("physically_active") else 0.5,
+        "diet_quality":         3,
+        "family_history":       0,
+        "stress_level":         5,
+        "sleep_hours":          7.0,
+        "bmi":                  bmi,
+    }
+
+
 @router.get("", response_model=list[LeadOut])
 def list_leads(
     limit: int = Query(50, ge=1, le=200),
@@ -28,9 +74,10 @@ def convert_lead(
 ):
     """Onboard a consented lead as a real patient (assistant + admin).
 
-    Copies the contact details, fills age/sex from the checkup the lead ran, and
-    preserves that checkup as the new patient's first assessment. Marks the lead
-    as followed up so it isn't converted twice.
+    Copies contact details, fills age/sex from the checkup, and preserves that
+    checkup as the new patient's first Assessment by re-running the clinical model.
+    Public-format inputs (new 10-feature schema) are mapped to the 21-feature
+    clinical schema before prediction; old-format inputs pass through unchanged.
     """
     lead = db.query(Lead).filter(Lead.id == lead_id).first()
     if not lead:
@@ -49,15 +96,21 @@ def convert_lead(
         notes="Onboarded from a public self-checkup lead.",
     )
     db.add(patient)
-    db.flush()  # assign patient.id before creating the assessment
+    db.flush()
 
-    # Preserve the lead's checkup as the patient's first assessment.
     try:
         if inputs:
-            result = ml_service.predict(inputs)
+            # Detect input format: new public schema has 'systolic_bp';
+            # old 21-feature schema has 'cp'. Map accordingly.
+            if "systolic_bp" in inputs:
+                clinical = _public_inputs_to_clinical(inputs)
+            else:
+                clinical = inputs
+
+            result = ml_service.predict(clinical)
             db.add(Assessment(
                 patient_id=patient.id,
-                inputs=inputs,
+                inputs=clinical,
                 predicted_class=result["predicted_class"],
                 risk_level=result["risk_level"],
                 disease_name=result["disease_name"],
@@ -68,7 +121,7 @@ def convert_lead(
                 created_by=user.id,
             ))
     except Exception:
-        pass  # conversion should succeed even if the assessment can't be recomputed
+        pass  # conversion succeeds even if the first assessment can't be created
 
     lead.followed_up = True
     lead.converted_patient_id = patient.id

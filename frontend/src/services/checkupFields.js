@@ -229,3 +229,110 @@ export function toPayload(form) {
   }
   return out;
 }
+
+// ── Public self-checkup fields (cardiovascular risk-tier model) ───────────────
+// Separate from the clinical STEPS above. These 11 objective, non-invasive inputs
+// feed the Kaggle Cardiovascular Disease model — no ECG or angiogram required.
+// The backend derives BMI from height + weight; all other fields map 1-to-1.
+
+export const PUBLIC_STEPS = [
+  {
+    title: "About you",
+    fields: [
+      {
+        key: "age", label: "Age", type: NUM, min: 1, max: 120, default: "",
+        help: "Your current age in years.",
+        normal: "Risk rises gradually with age",
+      },
+      {
+        key: "sex", label: "Sex", type: SEL,
+        options: [["1", "Male"], ["0", "Female"]], default: "",
+        help: "Biological sex (used by the model's training data).",
+      },
+      {
+        key: "height_cm", label: "Height (cm)", type: NUM, min: 100, max: 250, default: "",
+        help: "Your height in centimetres.",
+        normal: "e.g. 170 cm",
+      },
+      {
+        key: "weight_kg", label: "Weight (kg)", type: NUM, min: 20, max: 300, step: 0.5, default: "",
+        help: "Your weight in kilograms. BMI is calculated automatically.",
+        normal: "e.g. 70 kg",
+      },
+    ],
+  },
+  {
+    title: "Health numbers",
+    fields: [
+      {
+        key: "systolic_bp", label: "Systolic blood pressure (mmHg)", type: NUM, min: 60, max: 250, default: "",
+        help: "The top number when you measure your blood pressure.",
+        normal: "Normal: < 120",
+        status: (v) => { const x = n(v); if (x === null) return null; if (x < 90) return "caution"; if (x < 120) return "good"; if (x < 140) return "caution"; return "bad"; },
+      },
+      {
+        key: "diastolic_bp", label: "Diastolic blood pressure (mmHg)", type: NUM, min: 40, max: 200, default: "",
+        help: "The bottom number when you measure your blood pressure.",
+        normal: "Normal: < 80",
+        status: (v) => { const x = n(v); if (x === null) return null; if (x < 60) return "caution"; if (x < 80) return "good"; if (x < 90) return "caution"; return "bad"; },
+      },
+      {
+        key: "cholesterol_band", label: "Cholesterol level", type: SEL,
+        options: [["1", "Normal"], ["2", "Above normal"], ["3", "Well above normal"]], default: "",
+        help: "Your last cholesterol test result, or your doctor's assessment.",
+        status: cat({ "1": "good", "2": "caution", "3": "bad" }),
+      },
+      {
+        key: "glucose_band", label: "Blood sugar / glucose", type: SEL,
+        options: [["1", "Normal"], ["2", "Above normal (pre-diabetic)"], ["3", "Well above normal (diabetic)"]], default: "",
+        help: "Your fasting blood sugar level or diabetes status.",
+        status: cat({ "1": "good", "2": "caution", "3": "bad" }),
+      },
+    ],
+  },
+  {
+    title: "Lifestyle",
+    fields: [
+      {
+        key: "smoker", label: "Do you smoke?", type: SEL,
+        options: [["0", "No"], ["1", "Yes"]], default: "",
+        help: "Current regular smoker (cigarettes, cigars, or pipe).",
+        status: cat({ "0": "good", "1": "bad" }),
+      },
+      {
+        key: "alcohol", label: "Regular alcohol consumption?", type: SEL,
+        options: [["0", "No"], ["1", "Yes"]], default: "",
+        help: "Do you drink alcohol regularly (most weeks)?",
+        status: cat({ "0": "good", "1": "caution" }),
+      },
+      {
+        key: "physically_active", label: "Physically active?", type: SEL,
+        options: [["0", "No"], ["1", "Yes"]], default: "",
+        help: "Do you get at least 30 minutes of moderate exercise most days?",
+        status: cat({ "0": "caution", "1": "good" }),
+      },
+    ],
+  },
+];
+
+export const PUBLIC_INITIAL = {
+  age: "", sex: "", height_cm: "", weight_kg: "",
+  systolic_bp: "", diastolic_bp: "", cholesterol_band: "", glucose_band: "",
+  smoker: "", alcohol: "", physically_active: "",
+};
+
+const PUBLIC_INT_FIELDS = new Set([
+  "sex", "cholesterol_band", "glucose_band", "smoker", "alcohol", "physically_active",
+]);
+
+export function toPublicPayload(form) {
+  const out = {};
+  for (const [k, v] of Object.entries(form)) {
+    if (v === "" || v === null || v === undefined) {
+      out[k] = null;
+      continue;
+    }
+    out[k] = PUBLIC_INT_FIELDS.has(k) ? parseInt(v, 10) : parseFloat(v);
+  }
+  return out;
+}

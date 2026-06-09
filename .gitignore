@@ -15,3 +15,5 @@ mcp_query_audit.log
 env/
 ENV/
 .DS_Store
+backend/app/ml/cardio_train.csv
+backend/app/ml/public_risk_dataset.csv

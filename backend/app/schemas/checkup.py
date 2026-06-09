@@ -2,8 +2,10 @@ from pydantic import BaseModel, Field
 from typing import Optional
 
 
+# ── Clinical model (staff use) ───────────────────────────────────────────────
+
 class CheckupRequest(BaseModel):
-    """The 21 features, validated to the same ranges as the original CLI.
+    """The 21 features for the clinical staff assessment.
 
     The six cardiac fields (restecg, exang, oldpeak, slope, ca, thal) require an
     ECG/angiogram and are OPTIONAL. When omitted (None), ml_service estimates them
@@ -47,6 +49,45 @@ class CheckupResult(BaseModel):
     confidence: float
     probabilities: dict
     recommended_tests: list[str]
-    estimated_fields: list[str] = []   # cardiac fields estimated from the other answers
+    estimated_fields: list[str] = []
     department_contact: DepartmentContact
-    advice: str   # short message; stronger wording if risk is high
+    advice: str
+
+
+# ── Public risk-tier model (anonymous self-checkup) ──────────────────────────
+
+class PublicCheckupRequest(BaseModel):
+    """10 objective, non-invasive inputs for the public cardiovascular risk screener.
+
+    Height and weight are collected separately; the backend derives BMI from them
+    so the user doesn't need to calculate it.
+    """
+    age: float = Field(..., ge=1, le=120)
+    sex: int = Field(..., ge=0, le=1)
+    height_cm: float = Field(..., ge=100, le=250)
+    weight_kg: float = Field(..., ge=20, le=300)
+    systolic_bp: float = Field(..., ge=60, le=250,
+                               description="Systolic (top) blood pressure in mmHg")
+    diastolic_bp: float = Field(..., ge=40, le=200,
+                                description="Diastolic (bottom) blood pressure in mmHg")
+    cholesterol_band: int = Field(..., ge=1, le=3,
+                                  description="1=normal, 2=above normal, 3=well above normal")
+    glucose_band: int = Field(..., ge=1, le=3,
+                              description="Blood glucose: 1=normal, 2=above normal, 3=well above")
+    smoker: int = Field(..., ge=0, le=1)
+    alcohol: int = Field(..., ge=0, le=1)
+    physically_active: int = Field(..., ge=0, le=1)
+
+
+class PublicCheckupResult(BaseModel):
+    """Tier-based result from the public cardiovascular risk screener.
+
+    Returns Low / Medium / High risk rather than a disease subtype —
+    a population risk estimate, not a clinical diagnosis.
+    """
+    risk_tier: int            # 0=Low, 1=Medium, 2=High
+    risk_label: str           # "Low risk" / "Medium risk" / "High risk"
+    risk_probability: float   # calibrated P(cardiovascular disease)
+    recommended_action: str
+    department_contact: DepartmentContact
+    advice: str               # route-generated contextual message

@@ -75,7 +75,7 @@ def doctor_token(client, doctor_user):
     return client.post("/api/auth/login", json={"email": "doc@t.com", "password": "pass1234"}).json()["access_token"]
 
 
-# Valid 21-feature checkup payload
+# Valid 21-feature checkup payload — used by staff assessment tests
 SAMPLE_CHECKUP = {
     "age": 55, "sex": 1, "cp": 3, "trestbps": 145, "chol": 233, "fbs": 1,
     "restecg": 0, "thalach": 150, "exang": 0, "oldpeak": 2.3, "slope": 3,
@@ -84,9 +84,28 @@ SAMPLE_CHECKUP = {
     "stress_level": 7, "sleep_hours": 6, "bmi": 28.5
 }
 
+# New 11-field public format matching PublicCheckupRequest (for public checkup + lead tests)
+SAMPLE_PUBLIC_CHECKUP = {
+    "age": 55.0, "sex": 1,
+    "height_cm": 175.0, "weight_kg": 85.0,
+    "systolic_bp": 145.0, "diastolic_bp": 90.0,
+    "cholesterol_band": 2, "glucose_band": 1,
+    "smoker": 1, "alcohol": 0, "physically_active": 0,
+}
+
+# Clinical model mock (predict()) — used by staff assessment + lead conversion tests
 MOCK_PREDICTION = {
     "predicted_class": 2, "risk_level": "Moderate Risk",
     "disease_name": "Coronary Artery Disease", "confidence": 72.5,
     "probabilities": {"0": 5.0, "1": 10.0, "2": 72.5, "3": 12.5},
     "recommended_tests": ["Stress Test", "Echocardiogram"],
+    "estimated_fields": [],
+}
+
+# Public model mock (predict_public()) — used by public checkup tests
+MOCK_PUBLIC_PREDICTION = {
+    "risk_tier": 1, "risk_label": "Medium risk",
+    "risk_probability": 0.42,
+    "recommended_action": "Consider scheduling a checkup with your GP.",
+    "estimated_fields": [],
 }

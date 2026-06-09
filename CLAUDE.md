@@ -4,10 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A cardiology clinic platform that wraps the existing heart-disease ML model. It is
-**"File 1 of 2"** — File 2 (a read-only natural-language MCP query server) is a
-separate component and is deliberately **not** in this repo. File 1 only defines the
-schema File 2 will later read. Do not add any MCP / LangChain / LLM / AI-write code here.
+This repo contains **both files** of a two-part system:
+
+- **File 1** — a cardiology clinic platform that wraps the existing heart-disease ML model
+  (`backend/`, `frontend/`). It has **no AI/LLM code and no AI-driven write path**: every
+  write goes through a validated form endpoint.
+- **File 2** — a **read-only natural-language MCP query server** in `mcp_query_server/`. It is
+  the *only* place LLM / LangGraph / LangChain code lives, and it can **only read** (SELECT-only,
+  through the least-privilege `clinic_readonly` DB account). See the File 2 section below and
+  `mcp_query_server/README.md`.
+
+Keep the separation: **never add LLM / MCP / AI-write code to File 1**, and File 2 must stay
+read-only. File 1 owns the schema; File 2 reads a hardened view surface over it.
 
 ## Environment
 
@@ -33,16 +41,20 @@ schema File 2 will later read. Do not add any MCP / LangChain / LLM / AI-write c
 
 ## Running locally
 
-**With Docker (full stack: MySQL + backend + frontend):**
+**With Docker (full stack: MySQL + backend + frontend + File-2 query server):**
 ```bash
 cp backend/.env.example backend/.env       # set SECRET_KEY, DEPT_* values
+cp mcp_query_server/.env.example mcp_query_server/.env   # SECRET_KEY must MATCH backend; set OPENAI_API_KEY
 docker compose up -d --build
 docker compose exec backend python seed_admin.py   # first admin: admin@clinic.com / admin12345
 docker compose exec backend python seed_data.py    # optional: demo patients + assessments (pw demo12345)
 # Read-only surface for File 2 (views + least-privilege user), idempotent:
 Get-Content -Raw backend/db/readonly_setup.sql | docker compose exec -T mysql mysql -uroot -prootpass clinicdb
+# File-2 per-doctor view grants (CREATE VIEW / SHOW VIEW for clinic_readonly), idempotent:
+Get-Content -Raw mcp_query_server/db/scoping_grants.sql | docker compose exec -T mysql mysql -uroot -prootpass clinicdb
 ```
-Frontend → http://localhost:3000, API docs → http://localhost:8000/docs.
+Frontend → http://localhost:3000, API docs → http://localhost:8000/docs,
+File-2 query server → http://localhost:8100/docs.
 
 - MySQL is published on host port **3307** (`3307:3306` in `docker-compose.yml`) because a
   local `mysqld` commonly owns 3306. The backend still reaches MySQL at `mysql:3306` over the
@@ -80,6 +92,14 @@ On Windows PowerShell, set the vars first: `$env:DATABASE_URL="sqlite:///./test.
 SQLAlchemy `JSON` type and `CHAR(36)` UUID strings precisely so they run on both MySQL and
 SQLite — never switch to MySQL-specific column classes.
 
+**File 2 tests** are separate and need **no DB or OpenAI key** (pure-function + mocked LLM):
+```bash
+cd mcp_query_server && pip install -r requirements.txt && pytest tests/ -v
+```
+`test_guard.py` locks the allowlist (SELECT-only, no `leads`, no `password_hash`),
+`test_scoping.py` proves tables are rewritten onto the scoped views, and `test_pipeline.py`
+mocks the LLM to assert the guard rejects writes and that auth gating holds.
+
 ## Architecture
 
 ### Roles and access control
@@ -97,9 +117,11 @@ assigned to them.** Every doctor route filters on `Patient.assigned_doctor_id ==
 
 ### The public front door (no auth) — `routes/public.py`
 
-- `POST /api/public/checkup` runs the **cardiac-free PUBLIC model** (`predict_public`, see
-  below) and returns the result **plus** department contact (from `DEPT_*` env vars) and an
-  advice string. Stores **nothing**.
+- `POST /api/public/checkup` runs the **public risk-tier screener** (`predict_public`, see
+  below) over a handful of objective inputs and returns a **Low/Medium/High tier** (`risk_tier`
+  0/1/2 + `risk_label` + calibrated `risk_probability` + `recommended_action`) **plus**
+  department contact (from `DEPT_*` env vars) and an advice string. It is **not a diagnosis** and
+  never names a disease/subtype. Stores **nothing**.
 - `POST /api/public/lead` stores a result as a `Lead` **only when `consented=True`**, else 400.
   `leads` is a **separate table** from `patients`; a lead becomes a patient only via conversion.
 - Both public endpoints are **rate-limited** per client IP (`app/core/ratelimit.py`, a tiny
@@ -107,34 +129,66 @@ assigned to them.** Every doctor route filters on `Patient.assigned_doctor_id ==
   (conftest sets it `false` so tests aren't throttled). In-memory is per-process; a
   multi-instance deployment would need a shared store.
 
-### Two models: clinical (21-feature) vs public (cardiac-free) — `services/ml_service.py`
+### Two models: clinical (21-feature diagnosis) vs public (risk-tier screener) — `services/ml_service.py`
 
-The six cardiac features `restecg, exang, oldpeak, slope, ca, thal` need an ECG/angiogram and
-are the model's **strongest predictors**. There are **two models**, both `(model, scaler)`
-tuples:
+The two models answer **different questions** and are trained on **different data** with
+**disjoint feature sets** — do not conflate them. Both are still `(model, scaler)` tuples
+(`model, scaler = joblib.load(...)`).
 
 - **Clinical** — `predict()`, full 21 features (`MODEL_PATH`). Used by staff
-  `POST /api/patients/{id}/assess` and by lead conversion. If *any* cardiac field is `None`,
-  `_impute_optional()` estimates it from a 0..1 `_risk_score()` built off the always-present
-  fields. **Do not "simplify" this to fixed-normal defaults** — that masks real risk. A
-  clinician supplying all six skips imputation. `estimated_fields` lists what was imputed.
-- **Public** — `predict_public()`, 15 features (`PUBLIC_FEATURE_COLUMNS`, `PUBLIC_MODEL_PATH`).
-  Used by `POST /api/public/checkup`. It was *trained without* the cardiac fields, so it never
-  needs them and returns `estimated_fields: []`. Trade-off: it reliably separates
-  disease-vs-no-disease (the public-triage boundary) but subtypes weakly — an honest cost of
-  not having ECG/angiogram data. Retrain with `python app/ml/train_public_model.py` (in the
-  backend container; uses `app/ml/heart_disease_real_patients.csv`, deterministic).
+  `POST /api/patients/{id}/assess` and by lead conversion. Outputs a 4-class subtype
+  (none/angina/CAD/MI) + `probabilities` + `recommended_tests`. The six cardiac features
+  `restecg, exang, oldpeak, slope, ca, thal` need an ECG/angiogram and are its **strongest
+  predictors**; if *any* is `None`, `_impute_optional()` estimates it from a 0..1 `_risk_score()`
+  built off the always-present fields. **Do not "simplify" this to fixed-normal defaults** — that
+  masks real risk. A clinician supplying all six skips imputation. `estimated_fields` lists what
+  was imputed. This model and the `assessments` table are the lab-confirmed clinical world and are
+  **left untouched** by the public flow.
+- **Public** — `predict_public()`, a **calibrated risk-tier screener** (same category as
+  Framingham/ASCVD), **not** a diagnosis. Trained on the real **Kaggle Cardiovascular Disease
+  dataset (~70k rows)** over 10 obtainable objective inputs
+  (`PUBLIC_FEATURE_COLUMNS = age, sex, bmi, systolic_bp, diastolic_bp, cholesterol_band,
+  glucose_band, smoker, alcohol, physically_active`) — **no cardiac/ECG fields at all**. It is a
+  `HistGradientBoostingClassifier` wrapped in `CalibratedClassifierCV` (5-fold isotonic) that
+  predicts the binary `cardio` target, then maps the calibrated probability to **3 tiers** at
+  cut-points `_PUBLIC_TIER_LOW_MAX = 0.30` / `_PUBLIC_TIER_MED_MAX = 0.55`. Returns
+  `{risk_tier (0/1/2), risk_label (Low/Medium/High risk), risk_probability, recommended_action,
+  estimated_fields: []}` — never a `disease_name`/4-class breakdown. Evaluated with **ROC-AUC /
+  PR-AUC / recall, not accuracy** (current hold-out ROC-AUC ≈ 0.81; tiers separate cleanly by
+  actual disease rate, ~19% / ~41% / ~79%). This replaced an earlier cardiac-free 4-class model
+  that could only hit the ~52% majority-class baseline — risk factors can't recover a subtype that
+  the cardiac features *define*.
 
-The frontend cooperates: the public wizard **skips the cardiac step entirely** (the step is
-flagged `clinicalOnly: true` in `checkupFields.js`; `PublicCheckup.jsx` filters it out). The
-staff assessment form still shows all fields and relies on clinical imputation when blank.
+  **Retrain (deterministic, `random_state=42`), in the backend container:**
+  ```bash
+  python app/ml/prepare_public_dataset.py   # cleans cardio_train.csv → public_risk_dataset.csv
+  python app/ml/train_public_model.py       # → heart_disease_public_model.pkl, prints ROC-AUC/tiers
+  ```
+  Both CSVs (`app/ml/cardio_train.csv` raw, `app/ml/public_risk_dataset.csv` derived) are
+  **git-ignored** like the `.pkl`s — the raw is re-downloadable from Kaggle, the derived is
+  reproducible from it.
+
+The frontend reflects the split: the public wizard drives a **separate field set** —
+`PUBLIC_STEPS` in `checkupFields.js` (About you / Health numbers / Lifestyle), submitted via
+`toPublicPayload` — distinct from the clinical 21-field `STEPS`, which the staff assessment form
+keeps using untouched. The public wizard asks `height_cm` + `weight_kg`; the **backend derives
+BMI** before calling `predict_public`. Results render through `PublicRiskResult`
+(`RiskResult.jsx`), a tier card with a probability bar — never the clinical `CLASS_LABELS`.
 
 ### Lead conversion — `routes/leads.py`
 
 `GET /api/leads` (list) and `POST /api/leads/{id}/convert` are both `require_role("assistant")`
 (so admins pass too). Convert creates a `Patient` from the lead's contact info, fills age/sex
-from the checkup the lead ran, **re-runs the model to preserve that checkup as the patient's
-first `Assessment`**, and sets `lead.followed_up = True` so it can't be converted twice.
+from the checkup the lead ran, **re-runs the clinical model to preserve that checkup as the
+patient's first `Assessment`**, and sets `lead.followed_up = True` so it can't be converted twice.
+Because a public lead's `inputs` are now the **disjoint** public schema (BP bands, no cardiac
+fields), `_public_inputs_to_clinical()` first **bridges them into the clinical 21-feature schema**
+(e.g. `systolic_bp → trestbps`, `cholesterol_band → chol` proxy, BMI/smoking/activity carry over)
+and leaves the six cardiac fields `None` so clinical `_impute_optional()` fills them — never fixed
+defaults. The bridge is detected by the presence of the `systolic_bp` key, so old-format leads
+still pass straight through. The public tier itself stays in `leads`
+(`predicted_class = risk_tier`, `risk_level = tier label`, no `disease_name`); it is **not** copied
+into `assessments.predicted_class`, which remains the clinical 0–3 encoding.
 
 ### Staff write paths — forms only
 
@@ -193,6 +247,37 @@ the full connection guide, isolation proof, and suggested File-2 shape. The back
 `GET /health` returns `200`/`503` with DB connectivity for readiness polling; CORS origins come
 from the `ALLOWED_ORIGINS` env var (comma-separated, defaults to the local dev frontend).
 
+### File 2 — the read-only NL→SQL query server — `mcp_query_server/`
+
+A **separate FastAPI service** (port 8100, its own `docker-compose` service and `.env`) that
+lets a logged-in **doctor or admin** ask a plain-English question about patients/assessments.
+It reuses File 1's database and JWTs (so `SECRET_KEY`/`ALGORITHM` must match) but connects as
+the least-privilege `clinic_readonly` user. Defence in depth, in order:
+
+1. **NL→SQL** (`app/pipeline.py`) — a deterministic **LangGraph** graph (`generate_sql → guard`,
+   then `END`), `ChatOpenAI` (`gpt-4o-mini`, `temperature=0`). No autonomous tool loop. The
+   system prompt exposes only the allowlisted tables/columns from `app/schema_catalog.py`.
+2. **Guard** (`app/guard.py`) — rejects anything that isn't a single `SELECT`: blocks write/DDL
+   keywords, `SELECT *`, SQL comments, `INTO OUTFILE`/`LOAD_FILE`, and any table/column not on
+   the allowlist (so `leads` and `users.password_hash` are unreferenceable). Runs **before**
+   scoping, against the clean logical schema.
+3. **Scoping** (`app/scoping.py`, "option A") — after the guard passes, table names are rewritten
+   onto views. Doctors are routed through **per-doctor views** (`v_patients_<id>` /
+   `v_assessments_<id>`) that filter on `assigned_doctor_id`; admins onto the shared `v_*` views.
+   The LLM is **never** trusted to add the doctor filter — `main.py` rewrites the SQL itself.
+4. **DB grants** (`mcp_query_server/db/scoping_grants.sql`) — adds only `CREATE VIEW`/`SHOW VIEW`
+   to `clinic_readonly`; still **no base-table access**, so per-doctor views can only be built
+   over the `v_*` surface it can already read. A total guard bypass still hits `ERROR 1142` on a
+   secret.
+5. **Auth** (`app/auth.py`) — only `doctor`/`admin` JWTs pass; `assistant`/public get `403`.
+6. **Audit** (`app/audit.py`) — every request appends a JSON line (question, generated SQL,
+   scoped SQL, guard reason, row count, timings) to `AUDIT_LOG_FILE`.
+
+`POST /mcp/call` returns the **pre-scoping** `sql` (for transparency) plus `columns`/`rows`/
+`row_count`/`exec_time_ms`; `GET /mcp/tools` lists the single `query_clinic` tool. Setup order
+and the isolation proof are in `mcp_query_server/README.md` and `FILE2_READINESS.md`; the full
+decision-by-decision narrative for **both** files is in `PROJECT_GUIDE.md`.
+
 ### Frontend — `frontend/src`
 
 React + Vite + **Tailwind via CDN**. The design system lives in `index.html`: a `tailwind.config`
@@ -229,6 +314,10 @@ patient profile at `/staff/patients/:id` (`PatientDetail` — also holds the mon
 card and the full edit form for name/age/phone/email/notes), and per-staff profile at
 `/staff/admin/staff/:id` (`StaffDetail`, admin-only). In the
 admin dashboard, Staff and Patient rows are clickable and navigate to those detail pages.
+The **Ask DB** page (`pages/AskDb.jsx`, route `/staff/ask`, doctor/admin only, linked in
+`Navbar`) is the File-2 client: it posts questions to the query server via
+`services/mcpClient.js` (base URL from `VITE_MCP_URL`, default `http://localhost:8100`; on 401 it
+logs out like `apiClient`) and renders the generated SQL plus the result table.
 `authService.js` stores JWT + role in `localStorage`; `apiClient.js`
 attaches the bearer token and, on 401, logs out and redirects to `/login` **only** from
 `/staff/*` paths. `ProtectedRoute` takes an optional `role` (admins bypass). `Login.jsx` routes

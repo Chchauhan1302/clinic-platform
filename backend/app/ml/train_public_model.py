@@ -1,97 +1,107 @@
 """
-Train the PUBLIC (cardiac-free) heart-risk model.
+Train the PUBLIC cardiovascular-risk screener.
 
-The clinical model (`heart_disease_multiclass_model.pkl`) uses all 21 features,
-including 6 that require an ECG/angiogram (restecg, exang, oldpeak, slope, ca, thal).
-A member of the public running a self-checkup almost never has those numbers, so the
-clinical path *estimates* them from a risk score. That estimation is a reasonable
-fallback, but a model that was never trained to rely on those fields is more honest
-for the public flow.
+Uses the cleaned Kaggle Cardiovascular Disease dataset (~70k rows) to train
+a calibrated binary classifier (HistGradientBoosting + isotonic calibration),
+then maps the calibrated probability to Low / Medium / High risk tiers.
 
-This script trains a GradientBoostingClassifier on the 15 always-available features
-only and saves it as a `(model, scaler)` tuple — the SAME shape the app expects, so
-`ml_service` loads and uses it identically.
+This replaces the old approach of amputating cardiac features from the 746-row
+clinical file — a task that was unlearnable because the cardiac features ARE
+the diagnosis. Using a real population dataset with learnable risk factors
+(BP, cholesterol, BMI, glucose, lifestyle) yields ROC-AUC ~0.80 vs the
+old ~52% accuracy on a majority-class baseline.
 
-Run inside the backend container (it has the deps + the CSV via the bind mount):
+Prereq: run prepare_public_dataset.py first.
+
+Run inside the backend container:
+    docker compose exec backend python app/ml/prepare_public_dataset.py
     docker compose exec backend python app/ml/train_public_model.py
 
-Deterministic (random_state=42). Re-run anytime to regenerate the .pkl.
+Saves (model, scaler) to heart_disease_public_model.pkl  — same tuple shape the
+app expects, so ml_service loads it identically. Deterministic (random_state=42).
 """
 import os
 import joblib
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
-from sklearn.ensemble import GradientBoostingClassifier
-from sklearn.model_selection import train_test_split, StratifiedKFold
-from sklearn.utils.class_weight import compute_sample_weight
-from sklearn.metrics import accuracy_score, classification_report
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    roc_auc_score, average_precision_score,
+    classification_report, confusion_matrix,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CSV = os.path.join(HERE, "heart_disease_real_patients.csv")
-OUT = os.path.join(HERE, "heart_disease_public_model.pkl")
+CSV  = os.path.join(HERE, "public_risk_dataset.csv")
+OUT  = os.path.join(HERE, "heart_disease_public_model.pkl")
 
-# The 15 features a layperson can answer without an ECG/angiogram — i.e. the full
-# 21-feature order MINUS (restecg, exang, oldpeak, slope, ca, thal). Order is fixed
-# and mirrored by PUBLIC_FEATURE_COLUMNS in app/services/ml_service.py.
+# Feature order is fixed — must match PUBLIC_FEATURE_COLUMNS in ml_service.py.
 PUBLIC_FEATURE_COLUMNS = [
-    "age", "sex", "cp", "trestbps", "chol", "fbs", "thalach",
-    "smoking_status", "alcohol_consumption", "physical_activity",
-    "diet_quality", "family_history", "stress_level", "sleep_hours", "bmi",
+    "age", "sex", "bmi", "systolic_bp", "diastolic_bp",
+    "cholesterol_band", "glucose_band", "smoker", "alcohol", "physically_active",
 ]
 
-
-def _make_model():
-    # Heavily regularised: with only ~600 rows, 4 imbalanced classes and 15 features
-    # (no strong cardiac signal), depth-2 stumps + large leaves curb the train/val gap.
-    return GradientBoostingClassifier(
-        n_estimators=300, learning_rate=0.04, max_depth=2, subsample=0.7,
-        min_samples_leaf=30, max_features="sqrt",
-        n_iter_no_change=12, validation_fraction=0.12, tol=1e-4, random_state=42,
-    )
+# Probability cut-points for the 3 risk tiers — mirrored as constants in ml_service.py.
+# Tuned for screening sensitivity: err toward flagging, not dismissing.
+TIER_LOW_MAX = 0.30   # P < 0.30   → Low    (tier 0)
+TIER_MED_MAX = 0.55   # P < 0.55   → Medium (tier 1); P ≥ 0.55 → High (tier 2)
 
 
 def main():
     df = pd.read_csv(CSV)
-    X = df[PUBLIC_FEATURE_COLUMNS]
-    y = df["target"].astype(int)
-    print(f"Loaded {len(df)} patients · {len(PUBLIC_FEATURE_COLUMNS)} public features · "
-          f"classes {sorted(y.unique())}")
+    X  = df[PUBLIC_FEATURE_COLUMNS]
+    y  = df["cardio"].astype(int)
+    print(f"Loaded {len(df)} rows · {len(PUBLIC_FEATURE_COLUMNS)} features")
+    print(f"Target balance: {dict(y.value_counts().sort_index())}")
 
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.20, stratify=y, random_state=42
     )
 
-    scaler = StandardScaler().fit(X_train)
-    X_train_s = scaler.transform(X_train)
-    X_test_s = scaler.transform(X_test)
+    scaler    = StandardScaler().fit(X_train)
+    X_tr_s    = scaler.transform(X_train)
+    X_te_s    = scaler.transform(X_test)
 
-    # ── 5-fold CV on the training set (to watch the generalisation gap) ──────────
-    print("\n=== 5-Fold Stratified CV ===")
-    kf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    tr_scores, val_scores = [], []
-    for fold, (tr, val) in enumerate(kf.split(X_train_s, y_train)):
-        clf = _make_model()
-        clf.fit(X_train_s[tr], y_train.iloc[tr],
-                sample_weight=compute_sample_weight("balanced", y_train.iloc[tr]))
-        tr_scores.append(accuracy_score(y_train.iloc[tr], clf.predict(X_train_s[tr])))
-        val_scores.append(accuracy_score(y_train.iloc[val], clf.predict(X_train_s[val])))
-        print(f"  Fold {fold+1}: train={tr_scores[-1]:.3f}  val={val_scores[-1]:.3f}  trees={clf.n_estimators_}")
-    print(f"CV Val : {np.mean(val_scores)*100:.1f}% +/- {np.std(val_scores)*100:.1f}%")
-    print(f"CV Gap : {(np.mean(tr_scores)-np.mean(val_scores))*100:.1f}%")
+    # HistGradientBoosting (fast, sklearn 1.x native) with built-in early stopping,
+    # then wrapped in 5-fold isotonic calibration for reliable probability estimates.
+    base = HistGradientBoostingClassifier(
+        max_iter=500,
+        max_depth=5,
+        learning_rate=0.05,
+        min_samples_leaf=20,
+        early_stopping=True,
+        n_iter_no_change=20,
+        validation_fraction=0.10,
+        random_state=42,
+    )
+    model = CalibratedClassifierCV(base, cv=5, method="isotonic")
+    print("\nFitting calibrated model (5-fold isotonic) …")
+    model.fit(X_tr_s, y_train)
 
-    # ── Final fit on all training rows, evaluate on the held-out 20% ────────────
-    model = _make_model()
-    model.fit(X_train_s, y_train, sample_weight=compute_sample_weight("balanced", y_train))
-    print(f"\nEarly stopping used {model.n_estimators_} trees")
+    proba = model.predict_proba(X_te_s)[:, 1]
+    roc   = roc_auc_score(y_test, proba)
+    prc   = average_precision_score(y_test, proba)
+    print(f"\nROC-AUC : {roc:.4f}")
+    print(f"PR-AUC  : {prc:.4f}")
 
-    y_pred = model.predict(X_test_s)
-    print(f"\nHoldout accuracy: {accuracy_score(y_test, y_pred)*100:.1f}%")
-    print(classification_report(y_test, y_pred, digits=3,
-          target_names=["No disease", "Angina", "CAD", "MI"]))
+    # Tier distribution and disease rates on the test set
+    tiers = np.where(proba < TIER_LOW_MAX, 0, np.where(proba < TIER_MED_MAX, 1, 2))
+    print(f"\nTier distribution on test set (n={len(y_test)}):")
+    for t, label in [(0, "Low"), (1, "Medium"), (2, "High")]:
+        mask = tiers == t
+        if mask.sum() > 0:
+            rate = y_test.values[mask].mean()
+            print(f"  Tier {t} ({label:6s}): n={mask.sum():5d}  actual_disease_rate={rate:.3f}")
+
+    y_hard = (proba >= 0.5).astype(int)
+    print(f"\nClassification at 0.50 cut-point:")
+    print(classification_report(y_test, y_hard, target_names=["No CVD", "CVD"], digits=3))
+    print(f"Confusion matrix:\n{confusion_matrix(y_test, y_hard)}")
 
     joblib.dump((model, scaler), OUT)
-    print(f"Saved (model, scaler) -> {OUT}")
+    print(f"\nSaved (model, scaler) → {OUT}")
 
 
 if __name__ == "__main__":
