@@ -34,8 +34,9 @@ read-only. File 1 owns the schema; File 2 reads a hardened view surface over it.
 - Two model files in `backend/app/ml/`, both **git-ignored** (`*.pkl`) and both `(model, scaler)`
   tuples — always `model, scaler = joblib.load(...)`:
   `heart_disease_multiclass_model.pkl` (clinical, 21 features; copy in from the heart-disease
-  project) and `heart_disease_public_model.pkl` (cardiac-free, 15 features; regenerate with
-  `python app/ml/train_public_model.py`). See the two-models section below.
+  project) and `heart_disease_public_model.pkl` (the **risk-tier public screener**, 10 objective
+  features trained on the Kaggle dataset; regenerate with `python app/ml/prepare_public_dataset.py`
+  then `python app/ml/train_public_model.py`). See the two-models section below.
 - `backend/app/core/config.py` has **no defaults** for `DATABASE_URL` / `SECRET_KEY`;
   they must come from `backend/.env` or environment variables, or import fails.
 
@@ -106,10 +107,21 @@ mocks the LLM to assert the guard rejects writes and that auth gating holds.
 
 Three staff roles plus anonymous public users. Enforcement is centralized in
 `app/dependencies/auth.py`:
-- `get_current_user` decodes the JWT and loads the `User`.
+- `get_current_user` decodes the JWT and loads the `User`. It also enforces the token **`type`**
+  (must be `"access"`) and **`ver`** (must equal the user's current `token_version`) — both rides
+  on the `is_active` lookup it already does, so the hot path stays one query.
 - `require_role(*roles)` is a **dependency factory**; routes declare e.g.
   `Depends(require_role("assistant"))`. **`admin` always passes any `require_role` check**, so
   assistant-scoped routes are automatically available to admins.
+
+**Token lifecycle** (`routes/auth.py`, `core/security.py`): login issues a **15-min access token**
+(`type:"access"`) + a **7-day refresh token** (`type:"refresh"`); `POST /api/auth/refresh` mints a
+new access token (re-validating `is_active` + `token_version`). Revocation is per-user: bumping
+`users.token_version` (via admin `POST /api/admin/users/{id}/revoke-sessions`) invalidates all of
+that user's existing tokens — access **and** refresh — instantly. The frontend `apiClient` silently
+refreshes on a 401 and retries once (logic in `services/authErrorHandler.js`). File 2 verifies the
+same access tokens but does **not** check `token_version` (a revoked token works there until it
+expires, ≤15 min — an intentional decoupling).
 
 The load-bearing rule the whole design depends on: **a doctor can only ever see patients
 assigned to them.** Every doctor route filters on `Patient.assigned_doctor_id == user.id`

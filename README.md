@@ -1,48 +1,94 @@
 # Cardiology Clinic Platform
 
-A cardiology clinic platform built on top of the existing heart‑disease predictor
-(a FastAPI + scikit‑learn model), migrated to **MySQL**.
+A cardiology clinic platform built on top of an existing heart-disease predictor
+(a FastAPI + scikit-learn model), migrated to **MySQL**, then hardened into a
+two-service system with role-scoped access, an audited write path, and a read-only
+natural-language query layer.
 
-> This repo now contains **both files**. **File 1** is the clinic app + database
-> (everything below). **File 2** is the read‑only natural‑language query layer (the MCP
+> This repo contains **both files**. **File 1** is the clinic app + database
+> (everything below). **File 2** is the read-only natural-language query layer (the MCP
 > server) in [`mcp_query_server/`](mcp_query_server/) — see [its README](mcp_query_server/README.md).
 > File 1 only ever writes through validated forms; File 2 only ever reads, through a
-> least‑privilege database account. They stay cleanly separated.
+> least-privilege database account. They stay cleanly separated.
 
 ## What it does
 
-- **Public self‑checkup** (no login): anyone answers ~11 obtainable questions (age, sex,
+- **Public self-checkup** (no login): anyone answers ~11 obtainable questions (age, sex,
   height/weight, blood pressure, cholesterol & glucose bands, lifestyle) and gets a
-  colour‑coded **Low/Medium/High risk tier** with a calibrated probability — from a
-  **risk‑factor screener** (Framingham/ASCVD‑style) trained on the real ~70k‑row Kaggle
-  Cardiovascular dataset, **not** a diagnosis and never naming a disease. They also get the
-  cardiology department's contact info (including a prominent **emergency number**), and may
-  *optionally* consent to be saved as a **lead** for staff follow‑up. Nothing is stored
-  without consent. Staff assessments use the separate full 21‑feature clinical model.
+  colour-coded **Low/Medium/High risk tier** with a calibrated probability — from a
+  **risk-factor screener** (Framingham/ASCVD-style) trained on the real ~70k-row Kaggle
+  Cardiovascular dataset, **not** a diagnosis and never naming a disease. Results sitting
+  near a tier boundary are flagged as **borderline** so a near-threshold user isn't given
+  false confidence. They also get the cardiology department's contact info (including a
+  prominent **emergency number**), and may *optionally* consent to be saved as a **lead**
+  for staff follow-up. Nothing is stored without consent. Staff assessments use the separate
+  full 21-feature clinical model.
 - **Staff area** (login) with three roles:
 
 | Role | Capabilities |
 |---|---|
 | **assistant** | Create/edit/discharge patients via forms, search by name, room lookup, run assessments, convert leads |
-| **doctor** | Read‑only view of **only their assigned patients** + assessment history + a monitoring widget |
-| **admin** | Everything assistants can do, plus assign patients to doctors, manage staff accounts, view leads, and clinic‑wide monitoring |
+| **doctor** | Read-only view of **only their assigned patients** + assessment history (with data-provenance badges) + a monitoring widget |
+| **admin** | Everything assistants can do, plus assign patients to doctors, manage staff accounts, view leads, clinic-wide monitoring, the **audit trail**, and **force-logout** of any user |
 
-All writes go through **validated forms** — there is no AI‑driven write path anywhere.
+All writes go through **validated forms** — there is no AI-driven write path anywhere.
 
 Key scoping rule: **a doctor can only ever see patients assigned to them**
 (`patient.assigned_doctor_id == current_user.id`), enforced in every doctor query.
 
+## Architecture & key decisions
+
+The *why* behind the design, in brief. (Full decision-by-decision narrative — every
+trade-off, obstacle, and rejected alternative — is in [`PROJECT_GUIDE.md`](PROJECT_GUIDE.md).)
+
+- **Two services, one database, two database users.** File 1 owns all writes through
+  validated forms; File 2 is a read-only query layer that connects as a *weaker*,
+  SELECT-only account. Splitting them keeps the "no AI writes patient data" guarantee
+  structural rather than a matter of discipline, and lets File 2 be deployed, rate-limited,
+  and secured independently.
+- **Security is enforced at the database, not in application code — defence in depth.**
+  The load-bearing guarantees (a doctor can't see others' patients; nobody reads
+  `password_hash` or `leads` through File 2) are enforced by least-privilege grants and
+  per-doctor SQL views, *underneath* the application-level checks. The principle:
+  assume each layer can fail, and make the floor (the DB grant) something application bugs
+  can't undo.
+- **Authentication ≠ authorization.** A JWT proves *who* you are; it never decides *what*
+  you may touch. Role checks (`require_role`) plus per-object ownership scoping
+  (`assigned_doctor_id`) together prevent the classic IDOR mistake of "valid doctor reads
+  any patient."
+- **Two ML models for two different questions.** A 21-feature **clinical** model (staff,
+  lab-confirmed inputs, with imputation of missing cardiac fields) and a separate
+  **risk-tier public screener** (10 objective self-report inputs → Low/Medium/High,
+  calibrated, ROC-AUC ≈ 0.81). The public flow is a *population estimate*, deliberately
+  never a diagnosis.
+- **Honesty about uncertainty.** The public screener flags **borderline** results near a
+  tier cut-point, and any assessment derived from a public screening carries a
+  **provenance** record so a clinician never mistakes proxied inputs for measured data.
+- **Short-lived tokens with silent refresh + revocation.** Access tokens live 15 minutes
+  (refreshed transparently by the frontend); a per-user `token_version` lets an admin
+  force-logout a user everywhere instantly. Shrinks the exposure window of a leaked token
+  without logging users out mid-task.
+- **Accountability.** Every read and write of patient-identifiable data is recorded in an
+  `audit_logs` table (metadata only, never the values), readable by admins — so "who
+  accessed patient X?" is an answerable question.
+- **Portability to SQLite for tests.** `CHAR(36)` UUIDs and generic `JSON` columns (not
+  MySQL-native types) so the whole test suite runs on SQLite with no MySQL required.
+
 ## Tech
 
-- **Backend**: FastAPI, SQLAlchemy 2.x, MySQL (PyMySQL), JWT auth (python‑jose + passlib/bcrypt)
-- **Frontend**: React + Vite + Tailwind (via CDN)
-- **ML**: two `(model, scaler)` tuple `.pkl`s — a 21‑feature **clinical** model and a
-  15‑feature **public** (cardiac‑free) model; feature order fixed
+- **Backend**: FastAPI, SQLAlchemy 2.x, MySQL (PyMySQL), JWT auth (python-jose +
+  passlib/bcrypt) with short-lived access tokens + refresh tokens + per-user revocation
+- **Frontend**: React + Vite + Tailwind (via CDN); component tests with **Vitest + React
+  Testing Library**
+- **ML**: two `(model, scaler)` tuple `.pkl`s — a 21-feature **clinical** model, and a
+  **risk-tier public screener** (`HistGradientBoosting` + isotonic `CalibratedClassifierCV`)
+  trained on the ~70k-row Kaggle Cardiovascular dataset; feature order fixed and the two
+  feature sets deliberately disjoint
 - **Infra**: Docker Compose (MySQL + backend + frontend + mcp_query_server), GitHub Actions
   CI. A `backend/Dockerfile.prod` (no `--reload`, multiple workers) is provided for deployment;
   set `ALLOWED_ORIGINS` for your deployed frontend.
-- **File 2 (`mcp_query_server/`)**: FastAPI, LangGraph + LangChain (`ChatOpenAI` gpt‑4o‑mini),
-  `sqlparse` guard, `mysql-connector-python` — a read‑only NL→SQL service on port 8100.
+- **File 2 (`mcp_query_server/`)**: FastAPI, LangGraph + LangChain (`ChatOpenAI` gpt-4o-mini),
+  `sqlparse` guard, `mysql-connector-python` — a read-only NL→SQL service on port 8100.
 
 ## Run with Docker
 
@@ -56,9 +102,15 @@ docker-compose up --build
 - MySQL: localhost:**3307** (`clinic_app` / `clinic_pass`, db `clinicdb`) — host port is
   remapped from container `3306` because a local `mysqld` commonly already owns 3306
 
-> Both models in `backend/app/ml/` are **git‑ignored** (`*.pkl`). Copy the clinical
-> `heart_disease_multiclass_model.pkl` in from the heart‑disease project, and generate the
-> public one with `docker compose exec backend python app/ml/train_public_model.py`.
+> Both models in `backend/app/ml/` are **git-ignored** (`*.pkl`), as are the datasets. Copy
+> the clinical `heart_disease_multiclass_model.pkl` in from the heart-disease project, and
+> generate the public screener from the Kaggle data with:
+> ```bash
+> # places cardio_train.csv in backend/app/ml/, then:
+> docker compose exec backend python app/ml/prepare_public_dataset.py   # clean → public_risk_dataset.csv
+> docker compose exec backend python app/ml/train_public_model.py       # → heart_disease_public_model.pkl
+> ```
+> The training script prints ROC-AUC / PR-AUC / recall and the per-tier disease rate.
 
 ### Seed the first admin
 
@@ -94,42 +146,60 @@ npm run dev                  # http://localhost:3000
 
 ## Tests
 
-Tests use **SQLite** (no MySQL needed) and mock the ML model, so they run anywhere:
+**Backend** tests use **SQLite** (no MySQL needed) and mock the ML model, so they run anywhere:
 
 ```bash
 cd backend
 DATABASE_URL=sqlite:///./test.db SECRET_KEY=test pytest tests/ -v --cov=app
 ```
 
-Coverage includes: login + role enforcement, the doctor‑sees‑only‑assigned rule,
-public checkup, consent‑gated lead capture, patient CRUD, and that
+Coverage includes: login + role enforcement, the doctor-sees-only-assigned rule, public
+checkup (risk tiers + the borderline flag), consent-gated lead capture, patient CRUD,
+lead-conversion provenance, the audit trail, the token-lifecycle (refresh, type
+enforcement, admin revocation), the monitoring N+1 regression guard, and that
 `/api/auth/signup` returns 404 (no public staff signup).
+
+**Frontend** tests use **Vitest + React Testing Library** (jsdom):
+
+```bash
+cd frontend
+npm install
+npm test
+```
+
+Coverage includes: the public risk result rendering (incl. the borderline notice), the
+`ProtectedRoute` access guard (unauth → login, wrong role → own dashboard, admin bypass),
+and the API client's silent token-refresh logic — extracted into a pure,
+dependency-injected helper (`authErrorHandler.js`) and unit-tested (refresh-and-retry on
+401, logout on refresh failure, no retry loop on the refresh endpoint, no double-retry).
+12 tests across 3 files, run in CI on every push — see
+[`PROJECT_GUIDE.md`](PROJECT_GUIDE.md) Part 25.3.
 
 ## Database tables (stable for File 2)
 
-`users`, `patients`, `assessments`, `leads` — column names are kept stable because
-File 2 hardcodes a read‑only allowlist against them. File 2 may read
-`patients`, `assessments`, and `users` (name/role/id only); it must **never** read
-`leads` or `users.password_hash`.
+`users`, `patients`, `assessments`, `leads`, `audit_logs` — column names are kept stable
+because File 2 hardcodes a read-only allowlist against them. File 2 may read `patients`,
+`assessments`, and `users` (name/role/id only); it must **never** read `leads`,
+`audit_logs`, or `users.password_hash`.
 
-## File 2 — read‑only natural‑language query layer (`mcp_query_server/`)
+## File 2 — read-only natural-language query layer (`mcp_query_server/`)
 
-A **separate FastAPI service** where a logged‑in **doctor or admin** asks a question in plain
+A **separate FastAPI service** where a logged-in **doctor or admin** asks a question in plain
 English ("how many of my patients have severe risk?"). An LLM turns it into one `SELECT`, a
-guard validates it, role‑scoping rewrites the tables onto read‑only views (a doctor can only
-ever see their own patients), the query runs as a **SELECT‑only DB user**, and results come
-back as a table — every request audit‑logged. It is **read‑only by design**: there is no
+guard validates it, role-scoping rewrites the tables onto read-only views (a doctor can only
+ever see their own patients), the query runs as a **SELECT-only DB user**, and results come
+back as a table — every request audit-logged. It is **read-only by design**: there is no
 write path anywhere in it. Full details in [`mcp_query_server/README.md`](mcp_query_server/README.md).
 
 The guardrail is the **database**, not the prompt — defence in depth:
 
 - `backend/db/readonly_setup.sql` — three views (`v_staff`, `v_patients`, `v_assessments`)
-  and a least‑privilege `clinic_readonly` user with `SELECT` on the views only (no `leads`,
-  no `password_hash`).
+  and a least-privilege `clinic_readonly` user with `SELECT` on the views only (no `leads`,
+  no `audit_logs`, no `password_hash`).
 - `mcp_query_server/db/scoping_grants.sql` — adds `CREATE VIEW`/`SHOW VIEW` so the service can
-  build **per‑doctor views** on top of the `v_*` views (scoping option A) — *without* granting
-  any base‑table access, so the isolation above still holds.
-- `backend/db/schema_manifest.json` — machine‑readable columns/enums/relationships for the
+  build **per-doctor views** on top of the `v_*` views (scoping option A) — *without* granting
+  any base-table access, so the isolation above still holds.
+- `backend/db/schema_manifest.json` — machine-readable columns/enums/relationships for the
   NL→SQL prompt.
 - **`FILE2_READINESS.md`** — the contract File 2 builds against (connection, isolation proof).
 
@@ -144,5 +214,6 @@ docker compose up -d --build mcp_query_server
 # Service on http://localhost:8100 ; "Ask DB" page appears for doctor/admin in the frontend.
 ```
 
-> A deep, decision‑by‑decision narrative of **both** files (with every trade‑off and obstacle)
-> lives in [`PROJECT_GUIDE.md`](PROJECT_GUIDE.md).
+> A deep, decision-by-decision narrative of **both** files plus all later hardening (with every
+> trade-off and obstacle) lives in [`PROJECT_GUIDE.md`](PROJECT_GUIDE.md). The terse operating
+> manual (constraints, commands, gotchas) is [`CLAUDE.md`](CLAUDE.md).

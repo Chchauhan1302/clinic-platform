@@ -1139,7 +1139,197 @@ logged nothing about *access*. This closes that gap. The sub-decisions:
 
 ---
 
+## Part 24 — Token lifecycle: short-lived access + refresh + revocation (Hand-off #5)
+
+The original auth used a single JWT with a 120-minute expiry — the same token on every
+request, valid for two hours, with no way to cut it off early. Two consequences: a leaked
+token stayed dangerous for up to two hours, and at minute 121 the user was hard-logged-out
+mid-task. This hand-off replaces it with a standard two-token system plus per-user
+revocation, and — crucially — keeps the common request path stateless.
+
+### 24.1 — Decision: split into a short access token + a long refresh token
+- **Decision.** Login now issues **two** tokens: an **access token** (15 min, sent on every
+  request) and a **refresh token** (7 days, used *only* at `POST /api/auth/refresh` to mint a
+  new access token). Lifetimes live in `config.py` (`ACCESS_TOKEN_EXPIRE_MINUTES = 15`,
+  `REFRESH_TOKEN_EXPIRE_DAYS = 7`).
+- **Why.** A single long-lived token forces a bad trade: long enough to be convenient means
+  long enough to be dangerous if it leaks. Splitting the concern lets the *access* token be
+  short (small exposure window) while the *refresh* token keeps the user logged in across
+  days. Most requests stay a pure stateless JWT check — no DB hit on the hot path.
+- **Benefit.** The exposure window of a leaked access token drops from 120 minutes to 15,
+  with **no** loss of session convenience.
+- **Feature added.** `create_refresh_token` in `security.py`; `/api/auth/refresh` endpoint;
+  `TokenResponse` now carries both tokens.
+
+### 24.2 — Decision: type-tag the tokens so they can't be swapped
+- **Decision.** Each token carries a `type` claim (`"access"` / `"refresh"`). The auth
+  dependency rejects anything whose type isn't `"access"`; the refresh endpoint rejects
+  anything whose type isn't `"refresh"`.
+- **Why.** Without this, a 7-day refresh token could be presented as a bearer access token on
+  normal requests — which would completely defeat the point of the 15-minute access lifetime.
+  The two token types must not be interchangeable.
+- **Benefit.** A long-lived credential can never be used to authenticate ordinary requests;
+  the short-access guarantee actually holds.
+- **Feature added.** `type` enforcement in both `dependencies/auth.py` and the refresh route
+  (verified by tests: refresh-as-access → 401, access-as-refresh → 401).
+
+### 24.3 — Decision: revocation via a per-user `token_version`, not a session table
+- **Decision.** Add an integer `token_version` to `User`. Every token embeds the version it
+  was minted under (`ver`). On each request the auth dependency checks the token's `ver`
+  against the user's current `token_version`; a mismatch is a 401. Bumping the user's version
+  invalidates **all** their tokens instantly.
+- **Why.** With no revocation, deactivating a user (`is_active = False`) still leaves their
+  existing token valid until it expires — there's no way to *actively* cut off a compromised
+  account. Two designs were weighed:
+  - **Token versioning (chosen):** one integer on the user; the check rides along with the
+    `is_active` lookup the dependency *already* does, so the hot path gains **no extra query**.
+    It's revoke-all-per-user (you can't kill one device while keeping another).
+  - **A refresh-token table (rejected for this project):** stores each issued token with a
+    `revoked` flag, allowing *per-device* revocation and a session list — but adds a DB write
+    on login, a DB lookup on every refresh, and a table to manage. The per-device granularity
+    is a feature a clinic admin rarely needs, and the complexity isn't worth it here.
+- **Benefit.** An admin can force-logout a user **everywhere, immediately** (password
+  compromise, offboarding) for the cost of a single integer and no hot-path query.
+- **Feature added.** `token_version` column; admin endpoint
+  `POST /api/admin/users/{id}/revoke-sessions` that bumps it; the version check in the auth
+  dependency and the refresh route (so a revoked user can't even mint new access tokens).
+
+### 24.4 — Decision: re-validate the user at refresh time
+- **Decision.** `/api/auth/refresh` doesn't just trust a well-formed refresh token — it
+  re-loads the user and re-checks `is_active` **and** `token_version` before issuing a new
+  access token.
+- **Why.** The refresh token lives 7 days. If a user is deactivated or revoked on day 2, a
+  stale refresh token must not be able to keep minting fresh 15-minute access tokens for the
+  remaining 5 days. Revocation has to be honoured at the mint point, not just on normal
+  requests.
+- **Benefit.** Revocation and deactivation are effective within one access-token lifetime
+  (≤15 min) across the *whole* system, including the refresh path.
+- **Feature added.** Full user re-validation inside the refresh endpoint.
+
+### 24.5 — Decision: silent refresh in the frontend (the piece that makes 15 minutes usable)
+- **Decision.** The axios response interceptor in `apiClient.js` catches a 401, performs **one**
+  silent `POST /api/auth/refresh`, retries the original request with the new access token, and
+  only logs the user out if the refresh itself fails. Concurrent 401s share a single in-flight
+  refresh (de-duped), and the refresh endpoint's own 401 never triggers a refresh loop.
+- **Why.** With a naïve interceptor (the original "401 → logout"), a 15-minute access token
+  would log the user out every 15 minutes — turning a security improvement into a UX
+  regression. The refresh has to be invisible.
+- **Benefit.** Short-lived tokens become completely transparent to the user; they stay logged
+  in for days while every individual token is short-lived.
+- **Feature added.** A refresh-and-retry response interceptor; `authService` stores the refresh
+  token and exposes `getRefreshToken` / `setAccessToken`. (This logic was later extracted into a
+  pure, dependency-injected `authErrorHandler` so it could be unit-tested — see Part 25.3.)
+
+### 24.6 — Decision: keep File 2 compatible by *adding* claims, not changing them
+- **Decision.** The access token keeps its existing claims (`user_id`, `email`, `role`) and only
+  *adds* `type` and `ver`. File 2 is **not** modified.
+- **Why.** File 2 decodes the same JWTs with the shared secret. Changing or removing a claim
+  could break cross-service auth; *adding* claims is safe because File 2 ignores fields it
+  doesn't check. A refresh token won't normally reach File 2 anyway (it's only sent to
+  `/api/auth/refresh` on File 1).
+- **Benefit.** The whole token redesign ships without touching File 2 — the services stay
+  decoupled.
+- **Feature added.** (Documented limitation, intentionally out of scope:) File 2 does **not**
+  check `token_version`, so a revoked token could still be accepted *by File 2 only* until it
+  expires (≤15 min). Making File 2 honour revocation instantly would require it to look up the
+  user's version per call — turning it stateful, a deliberate trade-off declined here.
+
+### 24.7 — The migration subtlety
+`token_version` is a **new column on an existing table** (`users`), so unlike `audit_logs`
+(a whole new table that `create_all` builds automatically), it needs an `_ensure_column`
+entry in `main.py` for pre-existing MySQL databases. On fresh databases and the SQLite test
+DB, `create_all` adds it automatically. (This is the mirror image of the Part 21 schema note:
+new *table* → automatic; new *column* on an old table → needs `_ensure_column`.)
+
+## Part 25 — Frontend testing: Vitest + React Testing Library (Hand-off #6)
+
+The backend had a strong test suite from the start; the ~2,700-line frontend had **zero**
+automated tests. This hand-off establishes the tooling and covers the highest-value pieces.
+The theme is less "new feature" and more "make the most bug-prone UI logic verifiable."
+
+### 25.1 — Decision: Vitest + React Testing Library + jsdom
+- **Decision.** Use **Vitest** as the runner (it shares the project's Vite config), **React
+  Testing Library** (RTL) to render and query components, and **jsdom** as the in-memory
+  browser environment. A `test` block in `vite.config.js` sets `environment: "jsdom"` and a
+  setup file loads `@testing-library/jest-dom` matchers.
+- **Why.** Vitest is the natural fit for a Vite project (no separate build config, fast). RTL's
+  philosophy — *test what the user sees and does, not the component's internals* — produces
+  tests that survive refactors: you query by visible text and roles, not by implementation
+  details, so a component can be rewritten internally and the tests still pass as long as the
+  user-facing behaviour is unchanged.
+- **Benefit.** A fast, low-maintenance frontend suite that runs anywhere and doesn't break on
+  cosmetic refactors.
+- **Feature added.** Frontend test tooling + `npm test` / `npm run test:watch` scripts.
+
+### 25.2 — Decision: test the highest-value, logic-bearing components first
+- **Decision.** Cover three things: the **public risk result** rendering (`PublicRiskResult`),
+  the **`ProtectedRoute`** access guard, and the **token-refresh logic**. Skip trivial display
+  components, library behaviour, and exact CSS classes.
+- **Why.** Tests are only worth their maintenance cost where a bug would actually hurt and the
+  logic is non-trivial. `RiskResult` has conditional rendering (the borderline notice show/hide)
+  — a pure render test, no mocking. `ProtectedRoute` is security-critical (does it redirect the
+  unauthenticated, bounce the wrong role, let admin through?). The refresh logic is the trickiest,
+  most bug-prone code in the frontend. Testing styling or third-party libraries adds brittleness
+  for no signal.
+- **Benefit.** Maximum confidence per test; the suite documents the *intended behaviour* of the
+  security- and honesty-critical UI.
+- **Feature added.** `RiskResult.test.jsx` (4 cases, incl. borderline show/hide via
+  `getByText`/`queryByText`) and `ProtectedRoute.test.jsx` (4 cases, with `authService` mocked
+  to control auth state).
+
+### 25.3 — Refactor the refresh logic for testability (the real lesson)
+- **Status.** *Applied (Hand-off #6).* The two component suites (25.2) are in place, and this
+  refactor — the natural follow-on — was carried out: the extraction below ships with its own
+  unit tests, bringing the suite to 12 tests across 3 files.
+- **Decision.** The token-refresh logic previously lived *inside* the axios response interceptor
+  in `apiClient.js`, where it could only be tested by reaching into axios internals. It was
+  extracted into a pure function `makeAuthErrorHandler(deps)` that takes its dependencies
+  (`getRefreshToken`, `doRefresh`, `retry`, `logout`, `setAccessToken`) **injected**;
+  `apiClient.js` then wires the real dependencies in. Behaviour is identical; the logic became
+  trivially unit-testable.
+- **Why.** When something is hard to test, that's usually a design smell — code that's hard to
+  test is over-coupled. Rather than write a brittle test that pokes at axios's interceptor
+  machinery (which would violate "test behaviour, not implementation"), inject the dependencies
+  so the *logic* can be exercised in isolation with fakes.
+- **Benefit.** Four behaviours that matter are now locked by fast, deterministic tests:
+  (1) a 401 triggers refresh-and-retry, (2) a failed refresh logs out, (3) a 401 from the
+  refresh endpoint itself doesn't loop, (4) it never retries more than once. The production code
+  also got cleaner (a pure function with explicit dependencies) as a side effect.
+- **Feature added.** `services/authErrorHandler.js` (the extracted handler), `apiClient.js`
+  rewired to use it, and `authErrorHandler.test.jsx` (4 cases). This "refactor for testability by
+  injecting dependencies" is itself a point worth making in an interview — and here it's actually
+  done, with the handler unit-tested in isolation.
+
+### 25.4 — Wire `npm test` into CI
+- **Decision.** The existing frontend job in `.github/workflows/ci.yml` was extended to run
+  `npm ci && npm test && npm run build` in `frontend/`, alongside the backend job.
+- **Why.** A test suite that only runs locally rots. Running it on every push is what makes
+  "full-stack testing" a real, enforced property rather than a one-time effort.
+- **Benefit.** Frontend regressions are caught at push time, on both ends of the stack.
+- **Feature added.** CI coverage for the frontend suite — the `frontend` job now tests before it
+  builds, so a failing test fails the build.
+
+## Part 26 — Phase-Three (continued) decision log
+
+| Decision | Chosen | Rejected & why |
+|---|---|---|
+| Token model | Short access (15m) + refresh (7d) | One long-lived token — leak window too large, or hard logout mid-task |
+| Token swap defence | `type` claim, enforced both ways | No type — a refresh token could authenticate requests, defeating short access |
+| Revocation | Per-user `token_version` (rides the `is_active` lookup) | Refresh-token table — per-device granularity not worth the write/lookup/table cost here |
+| Refresh validation | Re-check `is_active` + `ver` at refresh | Trusting a well-formed refresh token — would let a revoked user mint tokens for days |
+| Frontend on 401 | Silent refresh + single retry, de-duped | Naïve "401 → logout" — would log users out every 15 minutes |
+| File 2 + new claims | Only *add* `type`/`ver`; don't touch File 2 | Changing claims — risks breaking cross-service auth |
+| Frontend test stack | Vitest + RTL + jsdom | Heavier setups; testing CSS/library internals — brittle, low signal |
+| What to test | Render logic, route guard, refresh logic | Trivial components / styling — maintenance cost without payoff |
+| Refresh testability | Extract pure `makeAuthErrorHandler(deps)` | Testing through axios internals — brittle, tests implementation not behaviour |
+| `token_version` migration | `_ensure_column` (new column on old table) | Relying on `create_all` — it doesn't add columns to existing tables |
+
+---
+
 *End of guide. Parts 1–9: File 1. Parts 10–17: File 2. Parts 18–23: Phase Three (accuracy,
-honesty, accountability). Two sentences tie it all together — **never trust the model with the
-security boundary; enforce it in the database**, and **never let a model output (or a proxied
-input) claim more certainty than it has; record what was estimated and audit who saw it.***
+honesty, accountability). Parts 24–26: hardening the auth lifecycle and adding full-stack
+test coverage. Three sentences tie it all together — **never trust the model with the security
+boundary; enforce it in the database**; **never let a model output (or a proxied input) claim
+more certainty than it has; record what was estimated and audit who saw it**; and **make the
+credentials short-lived and revocable, and make the bug-prone logic testable by isolating
+it.***
