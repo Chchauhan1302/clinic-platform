@@ -177,3 +177,20 @@ def list_audit(
         }
         for r in rows
     ]
+
+
+@router.post("/users/{user_id}/revoke-sessions")
+def revoke_sessions(
+    user_id: str,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_role("admin")),
+):
+    """Force-logout a user everywhere by bumping their token_version. All access
+    and refresh tokens issued before this call become invalid immediately."""
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    target.token_version = (target.token_version or 0) + 1
+    db.commit()
+    return {"user_id": target.id, "token_version": target.token_version,
+            "detail": "All sessions revoked"}

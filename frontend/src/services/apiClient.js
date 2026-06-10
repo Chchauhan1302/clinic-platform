@@ -11,11 +11,41 @@ apiClient.interceptors.request.use((config) => {
   return config;
 });
 
+let refreshing = null; // de-dupe concurrent refreshes
+
 apiClient.interceptors.response.use(
   (res) => res,
-  (err) => {
-    // Only bounce staff out on auth failures; public endpoints never 401.
-    if (err.response?.status === 401) {
+  async (err) => {
+    const original = err.config;
+    const status = err.response?.status;
+
+    // Try a single silent refresh on a 401, but never for the refresh call itself
+    // and never more than once per original request.
+    const isRefreshCall = original?.url?.includes("/api/auth/refresh");
+    if (status === 401 && !original?._retried && !isRefreshCall) {
+      const refreshToken = authService.getRefreshToken();
+      if (refreshToken) {
+        try {
+          original._retried = true;
+          // Share one in-flight refresh across concurrent 401s.
+          refreshing =
+            refreshing ||
+            apiClient.post("/api/auth/refresh", { refresh_token: refreshToken });
+          const r = await refreshing;
+          refreshing = null;
+          const newAccess = r.data.access_token;
+          authService.setAccessToken(newAccess);
+          original.headers.Authorization = `Bearer ${newAccess}`;
+          return apiClient(original); // retry the original request
+        } catch (e) {
+          refreshing = null;
+          // Refresh failed (expired/revoked) → fall through to logout below.
+        }
+      }
+    }
+
+    // Hard auth failure: clear session and bounce staff to login.
+    if (status === 401) {
       authService.logout();
       if (window.location.pathname.startsWith("/staff")) {
         window.location.href = "/login";

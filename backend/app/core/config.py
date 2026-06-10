@@ -5,7 +5,8 @@ class Settings(BaseSettings):
     DATABASE_URL: str
     SECRET_KEY: str
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 120
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     MODEL_PATH: str = "app/ml/heart_disease_multiclass_model.pkl"
     # Cardiac-free model for anonymous self-checkups (15 features, no ECG/angiogram).
     PUBLIC_MODEL_PATH: str = "app/ml/heart_disease_public_model.pkl"

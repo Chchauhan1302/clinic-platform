@@ -11,6 +11,12 @@
 > pack** — a 2-minute pitch plus the questions you're most likely to be asked, with answers.
 > If you read only one thing the night before an interview, read Part 0's concept primer
 > (Part 10.1) and Part 17.
+>
+> **Parts 18–23 are "Phase Three"** — work done *after* both files were complete: rebuilding the
+> public self-checkup into a calibrated **risk-tier screener** on a real 70k-patient dataset, and
+> four accountability/quality hand-offs (a *borderline* honesty flag, data **provenance**,
+> **audit logging**, and an N+1 performance fix). Each is written as Decision → Why → Benefit →
+> Feature. If a fact in Parts 1–17 disagrees with Parts 18–23, **Parts 18–23 win** (they're newer).
 
 ---
 
@@ -832,7 +838,8 @@ A: File 1 issues a JWT at login signed with a secret key, carrying the user's id
 - **`SQL SECURITY DEFINER` views** let a weak user read three safe windows with zero base-table
   grants.
 - **Two ML models** — a 21-feature clinical model (staff, with imputation of missing cardiac
-  fields) and a 15-feature cardiac-free public model (honest for a layperson who has no ECG).
+  fields) and, after Phase Three, a **calibrated risk-tier public screener** trained on a real
+  ~70k-patient dataset (10 objective inputs → Low/Medium/High, ROC-AUC ≈ 0.81). See Part 18.
 - **Conservative monitoring threshold** in the clinical flow biases toward *sensitivity*
   (flagging disease) over specificity — the right error to make in medicine.
 - **`temperature=0`** for reproducible SQL; **LangGraph** for an inspectable, testable pipeline.
@@ -846,8 +853,9 @@ A: File 1 issues a JWT at login signed with a secret key, carrying the user's id
   the DB grant is the actual boundary, so it's defence in depth, not a hole.
 - The rate-limiter (File 1) and any per-process caches are in-memory — a multi-instance
   deployment would need a shared store (e.g. Redis).
-- The public model trades disease *sub-typing* accuracy for an honest no-ECG triage; a larger
-  dataset would help. The clinical model + imputation is the higher-fidelity path.
+- The public screener (Phase Three, Part 18) is a *population* risk estimate from self-reportable
+  inputs — deliberately **not** a diagnosis and never a disease subtype; the clinical 21-feature
+  model + imputation remains the higher-fidelity, lab-confirmed path.
 - Per-doctor views accumulate one pair per doctor; harmless at clinic scale, but you'd add a
   cleanup job at very large staff counts.
 - Secrets (`readonly_pass`, `SECRET_KEY`) are local-dev defaults — rotate and inject via a
@@ -863,6 +871,275 @@ makes an answer land.
 
 ---
 
-*End of guide. Parts 1–9: File 1. Parts 10–17: File 2. The single sentence that ties it all
-together — **never trust the model with the security boundary; enforce it in the database** —
-is worth leading with and closing on.*
+# ════════════  PHASE THREE — ACCURACY, HONESTY & ACCOUNTABILITY  ════════════
+
+> Everything below was done *after* both files were complete. It does **not** touch File 2 and it
+> does **not** change the clinical 21-feature model or the `assessments` table. The theme is no
+> longer "build the thing" but "make the thing honest, accountable, and fast." Every decision is
+> written as **Decision → Why → Benefit → Feature** so each one's payoff is explicit.
+
+## Part 18 — Rebuilding the public self-checkup as a calibrated risk-tier screener
+
+### 18.0 — The problem that triggered the whole rebuild
+The original public model (Part 9, item 5 / Part 4 Stage 5) was the *clinical* model with its six
+cardiac features **amputated** — it kept the 15 self-report features and still tried to predict the
+**4-class disease subtype** (none / angina / CAD / MI). That task is **unlearnable from risk
+factors**: the cardiac features (ECG, angiogram) literally *define* the subtype, so removing them
+and asking the leftover features to recover it is asking the impossible. Measured result: accuracy
+barely above the majority-class baseline (class 0 ≈ 52% of rows), and worse, the UI **over-claimed
+a specific disease** to a layperson. It was both inaccurate *and* dishonest.
+
+The cardiac features can't be recovered from any public dataset (they need a hospital). So the only
+honest, higher-accuracy path is to stop pretending the public flow is a diagnosis and turn it into
+what it actually is: a **risk-factor screener**, the same category as Framingham / ASCVD scores.
+
+> **Out of scope, explicitly rejected by the user before this work began (the "idea 3 / idea 4"
+> line):** treating any public model output as a *confirmed diagnosis*, and *auto-writing* public
+> results into the clinical `assessments` table as ground truth. The clinical model and
+> `assessments` stay the lab-confirmed world; the public flow stays a population estimate.
+
+### 18.1 — Decision: adopt a real, large dataset and reshape the feature set to match it
+- **Decision.** Train the public model on the **Kaggle "Cardiovascular Disease" dataset**
+  (`cardio_train.csv`, ~70,000 real patients), and define the public feature set as *that
+  dataset's* objective columns — not the clinic's schema. Harmonize toward the data, not the data
+  toward us.
+- **Why.** The dataset is real, large, ~balanced (~50/50, so a strong AUC is achievable), and its
+  columns are **exactly the obtainable, non-invasive inputs** a member of the public can supply:
+  age, sex, height, weight, systolic/diastolic blood pressure, cholesterol band, glucose band,
+  smoking, alcohol, physical activity. No ECG, no angiogram. Borrowing a real population's outcomes
+  is how you "get accuracy without per-patient labs."
+- **Benefit.** A genuinely learnable task on real data → hold-out **ROC-AUC ≈ 0.81** (vs the old
+  ~52% baseline). The model now separates disease-vs-no-disease meaningfully instead of guessing.
+- **Feature added.** The public wizard asks **obtainable objective numbers** (BP, cholesterol/
+  glucose bands) it never used to — a materially more informative checkup.
+
+### 18.2 — Decision: predict a binary target, then map to 3 risk tiers (not 4 subtypes)
+- **Decision.** Train a **binary** classifier on the dataset's `cardio` label, then convert the
+  predicted probability into **3 tiers** — Low (`p < 0.30`), Medium (`0.30 ≤ p < 0.55`), High
+  (`p ≥ 0.55`). Constants `_PUBLIC_TIER_LOW_MAX` / `_PUBLIC_TIER_MED_MAX` live in `ml_service.py`,
+  mirrored in the training script.
+- **Why.** "Does this person carry cardiovascular risk?" is answerable from risk factors; "which
+  *subtype*?" is not. Tiers are also the honest unit for a screener — they communicate *graded
+  concern*, not a label that implies certainty.
+- **Benefit.** The tiers separate cleanly by **actual disease rate** in the held-out set:
+  ~**19% / 41% / 79%** for Low / Medium / High — i.e. the tiers mean something real, monotonically.
+- **Feature added.** The result screen shows **Low / Medium / High risk + a probability**, never
+  "Class 0–3" or a disease name.
+
+### 18.3 — Decision: HistGradientBoosting wrapped in calibration (isotonic, 5-fold)
+- **Decision.** `CalibratedClassifierCV(HistGradientBoostingClassifier(...), cv=5,
+  method="isotonic")`, `random_state=42` (deterministic).
+- **Why.** Tiering on a probability is only valid if the probability is **trustworthy** — a raw
+  boosted-tree score isn't well-calibrated. Isotonic calibration over 5 folds makes "0.55" actually
+  mean "~55% of such patients have disease," which is exactly what the cut-points rely on.
+- **Benefit.** The cut-points become principled, the borderline flag (Part 19) becomes meaningful,
+  and the tier→disease-rate alignment above is what you'd expect from a calibrated model.
+- **Feature added.** A reproducible retrain path: `prepare_public_dataset.py` (clean raw →
+  `public_risk_dataset.csv`) then `train_public_model.py` (→ `heart_disease_public_model.pkl`,
+  printing ROC-AUC / PR-AUC / tier distribution).
+
+### 18.4 — Decision: evaluate with ROC-AUC / PR-AUC / recall, not accuracy
+- **Decision.** The training script reports **ROC-AUC, PR-AUC, and recall**, plus the per-tier
+  disease rate — not a single accuracy number.
+- **Why.** Accuracy is the metric that *hid* the original model's failure (52% "accuracy" was just
+  predicting the majority class). For a screener you care about **ranking** (AUC) and **catching
+  true cases** (recall/PR-AUC), because a missed high-risk patient is the costly error.
+- **Benefit.** The metric now reflects the clinical goal (sensitivity-leaning triage), and a future
+  regression in ranking quality is visible instead of masked.
+- **Feature added.** Honest, medically-appropriate evaluation output every retrain.
+
+### 18.5 — Decision: collect height + weight, derive BMI on the backend
+- **Decision.** `PublicCheckupRequest` takes `height_cm` + `weight_kg`; the route computes
+  `bmi = weight / (height/100)²` before calling `predict_public`.
+- **Why.** A layperson knows their height and weight, not their BMI. Asking for the derived value
+  is a worse UX and invites arithmetic errors.
+- **Benefit.** Lower friction, fewer bad inputs, and BMI is computed one consistent way.
+- **Feature added.** The "About you" wizard step asks the two numbers people actually know.
+
+### 18.6 — Decision: keep the public and clinical feature sets deliberately disjoint
+- **Decision.** `PUBLIC_FEATURE_COLUMNS` (10 objective inputs) is **separate** from the clinical
+  `FEATURE_COLUMNS` (21). On the frontend, a separate `PUBLIC_STEPS` config drives the public
+  wizard; the staff 21-field `STEPS` is untouched.
+- **Why.** The two models answer different questions on different data. Overloading one field config
+  for both (the old approach) is how a "public reshape" accidentally breaks the staff form.
+- **Benefit.** Each form evolves independently; the clinical assessment path carries **zero risk**
+  from public-model changes.
+- **Feature added.** A public wizard (`PublicRiskResult` tier card with a probability bar) visibly
+  distinct from the staff assessment UI.
+
+### 18.7 — Decision: bridge public→clinical inputs at lead conversion (the trickiest integration)
+- **Decision.** Because a public lead's stored `inputs` are now the *disjoint* public schema,
+  `convert_lead` first runs `_public_inputs_to_clinical()` to map them into the 21-feature clinical
+  schema (`systolic_bp → trestbps`, `cholesterol_band → chol` proxy, BMI/smoking/activity carry
+  over) and leaves the six cardiac fields `None` so the clinical `_impute_optional()` estimates
+  them. The bridge is keyed on the presence of `systolic_bp`, so old-format leads still pass
+  straight through.
+- **Why.** Conversion re-runs the **clinical** model to seed the patient's first assessment. With
+  disjoint inputs that call would otherwise crash (and the `try/except` would silently swallow it,
+  producing a patient with no first assessment).
+- **Benefit.** Lead→patient conversion keeps working end-to-end, preserving the "first assessment
+  from the checkup they ran" behaviour while honouring the clinical model's "don't assume normal"
+  rule.
+- **Feature added.** Seamless conversion of the new objective-input leads into real patients.
+
+### 18.8 — Decision: git-ignore both the raw and derived datasets
+- **Decision.** `cardio_train.csv` (raw) and `public_risk_dataset.csv` (derived) are git-ignored,
+  like the `.pkl`s.
+- **Why.** The raw file is re-downloadable from Kaggle; the derived file and model are reproducible
+  from it via the two scripts. Committing 100+ MB of data into the repo is wasteful and pointless.
+- **Benefit.** A lean repo; a clone regenerates everything deterministically.
+- **Feature added.** A documented, one-command reproduce path in `CLAUDE.md`.
+
+## Part 19 — Honesty signal: the "borderline" flag (Hand-off #1, part A)
+
+- **Decision.** `predict_public` returns `borderline: True` when the calibrated probability sits
+  within `_PUBLIC_TIER_BORDERLINE_BAND = 0.05` of either cut-point; `PublicCheckupResult.borderline`
+  carries it; `PublicRiskResult.jsx` shows a "your result sits close to a tier boundary" note.
+- **Why.** A probability of 0.31 is reported as "Medium" and 0.29 as "Low," but they're
+  statistically almost identical. Presenting a hard tier with no caveat implies a confidence the
+  model doesn't have. This signal is **only meaningful because the model is calibrated** (Part 18.3)
+  — the distance to the cut-point is only trustworthy if the probability is.
+- **Benefit.** Honest uncertainty communication; a near-boundary user is nudged toward a
+  professional checkup rather than over-trusting the tier.
+- **Feature added.** A borderline notice on the public result, plus a `borderline` field other
+  clients can consume.
+
+## Part 20 — Provenance: never mistake proxied data for measured data (Hand-offs #1B + #2)
+
+### 20.1 — Decision: stamp `_provenance` into a converted lead's first assessment
+- **Decision.** When `convert_lead` builds the first assessment, it stores
+  `inputs["_provenance"] = {derived_from, proxied_fields, estimated_fields, note}` —
+  `derived_from = "public_screening"` for bridged leads, `"clinical_input"` otherwise. It rides
+  inside the existing `inputs` JSON, so **no schema migration**.
+- **Why.** After the Part 18.7 bridge, a converted-lead assessment is built from *proxied* clinical
+  values (e.g. cholesterol band → a representative mg/dl), not measured ones. Nothing recorded that
+  fact — a clinician could read a proxied estimate as if it were lab data. That's a patient-safety
+  gap.
+- **Benefit.** Proxied/estimated assessments are self-describing and auditable; the proxy decision
+  is traceable per assessment.
+- **Feature added.** A provenance record on every converted-lead assessment.
+
+### 20.2 — Decision: centralize the proxy constants
+- **Decision.** The magic numbers became named module constants in `leads.py`:
+  `CHOL_BAND_TO_MGDL`, `GLUC_BAND_TO_FBS`, `_THALACH_AGE_FACTOR`.
+- **Why.** Clinical assumptions buried inside a function body are invisible to the clinician who
+  should review them. They're assumptions, not learned values, and deserve to be reviewable in one
+  place.
+- **Benefit.** A reviewer can audit and tune every public→clinical assumption without reading the
+  function logic.
+- **Feature added.** A single auditable home for the proxy mapping.
+
+### 20.3 — Decision: surface provenance to doctors (and only doctors) in the UI
+- **Decision.** `GET /api/doctor/patients/{id}/assessments` now returns `provenance` +
+  `estimated_fields`; `PatientDetail.jsx` adds an **Assessment history** panel that badges
+  public-screening assessments in amber ("Derived from public screening … proxied: cp, chol, fbs,
+  thalach"). The history fetch only runs for the `doctor` role.
+- **Why.** A record is only useful if it's *visible* where decisions are made. The only existing
+  endpoint that lists a patient's assessments is doctor-only and **ownership-scoped** (the patient
+  must be assigned to that doctor) — and that scoping is correct and must not be weakened. So the
+  panel populates for doctors viewing their own patients; for other roles it simply doesn't render.
+- **Benefit.** A doctor sees at a glance which assessments are built on measured vs proxied data —
+  the provenance is actionable, not just stored. The doctor-only scoping (the load-bearing rule from
+  Part 1) is preserved.
+- **Feature added.** An assessment-history timeline on the patient page with a clear
+  not-measured-data badge.
+
+## Part 21 — Patient-data audit logging (Hand-off #3)
+
+File 2 always had an audit log; File 1 — the service that actually reads and writes patient data —
+logged nothing about *access*. This closes that gap. The sub-decisions:
+
+### 21.1 — Decision: store the trail in a DB table (`audit_logs`), not a flat file
+- **Why.** The whole point is to *answer questions* — "who accessed patient X?" — which means it
+  must be queryable. A flat file isn't.
+- **Benefit.** `GET /api/admin/audit?target_id=…` answers access questions directly.
+- **Feature added.** A queryable `audit_logs` table + admin reader endpoint.
+
+### 21.2 — Decision: log metadata only, never the sensitive values
+- **Why.** If the audit log stored patient names / contact info / assessment inputs, it would become
+  a *second copy of PII* to secure — doubling the attack surface to add accountability is a bad
+  trade. So each row holds only: actor id+role, action verb, target type+id, client IP, timestamp.
+- **Benefit.** Full accountability with **no new PII store**; the audit table is safe to expose to
+  admins.
+- **Feature added.** A privacy-preserving audit trail (`patient.view`, `patient.update`,
+  `assessment.create`, `lead.convert`, `auth.login_success/_failure`, …).
+
+### 21.3 — Decision: audit reads, not just writes
+- **Why.** In healthcare, *viewing* a chart you shouldn't (the "snooping" scenario) is itself the
+  event you most want to catch. Logging only mutations would miss it.
+- **Benefit.** The trail captures unauthorized-looking access patterns, not just changes.
+- **Feature added.** GET routes (e.g. `patient.view`, `patient.search`) are instrumented.
+
+### 21.4 — Decision: fail-open (an audit failure must never break the user's action)
+- **Why.** A logging fault must never block patient care. `record_audit` commits its own row and
+  swallows+logs any exception. A stricter compliance system would fail-*closed*; for this project
+  the documented choice is fail-open, and that choice is stated, not hidden.
+- **Benefit.** Audit logging can never become an availability risk for the clinic app.
+- **Feature added.** A resilient `record_audit` helper that's safe to call from any route.
+
+### 21.5 — Decision: explicit helper calls in routes, not middleware
+- **Why.** Middleware can't reliably know *which patient* a request touched or *who* the
+  authenticated user is without re-parsing the route and token. Explicit calls know exactly the
+  actor and target. The accepted cost — a new sensitive route must remember to call `record_audit`
+  — is documented as a known limitation (a future auto-audit dependency could remove it).
+- **Benefit.** Precise, correct audit rows (right actor, right target) instead of guessed ones.
+- **Feature added.** Per-route audit instrumentation with accurate targets.
+
+(Schema note: `audit_logs` is a *whole new table*, so `create_all` builds it on next startup — no
+`_ensure_column` entry needed, which is only for columns added to pre-existing tables. And it is
+**not** part of File 2's read-only surface — it stays off the `v_*` views and the allowlist.)
+
+## Part 22 — Performance: killing the monitoring N+1 (Hand-off #4)
+
+- **Decision.** Rewrite `flag_worsening_patients` and `monitored_patients` so each issues a
+  **constant** number of queries: fetch the patients, then **one** `IN (...)` query for all their
+  assessments newest-first, then stitch in Python (keep the latest 1–2 per patient). Signatures and
+  return shapes are byte-for-byte unchanged.
+- **Why.** Both functions previously ran one assessment query **per patient** inside a loop — the
+  classic **N+1** pattern (21 queries for 20 patients). It scales linearly with the patient count
+  and quietly gets slower as the clinic grows.
+- **Why not `joinedload`?** That would eagerly load *every* assessment for every patient, but these
+  functions only need the latest one or two. Pulling all of them and sorting in Python wastes
+  transfer. The `IN (...)`-newest-first approach is constant queries *and* minimal data.
+- **Benefit.** Constant query count regardless of clinic size (measured: **2–3 SELECTs for 15
+  patients** instead of ~16) — the monitoring widgets stay fast at scale. Behaviour identical, so
+  no route/frontend change.
+- **Feature added.** A scalable monitoring section, plus a **regression guard**
+  (`test_monitoring_uses_constant_queries_no_n_plus_1`) that counts queries so the N+1 can't
+  silently return.
+- **One subtlety worth knowing.** The regression test binds its query counter to `db.get_bind()`
+  (the engine the *test session* actually uses), **not** `app.database.engine` — because conftest
+  creates its own separate engine. The original hand-off listened on the app engine, which would
+  have counted **zero** queries and passed vacuously; binding to the session's real engine was
+  proven to count the genuine queries (so the guard actually guards).
+
+## Part 23 — Phase-Three decision log (quick reference)
+
+| Decision | Chosen | Rejected & why |
+|---|---|---|
+| Public model task | Risk-tier screener (binary→3 tiers) | 4-class subtype from risk factors — unlearnable, ~52% baseline, over-claims a diagnosis |
+| Public training data | Real Kaggle ~70k dataset | The small ~746-row clinical file with cardiac features amputated |
+| Public features | 10 objective inputs, disjoint from clinical | Overloading the clinical 21-field config — risks breaking the staff form |
+| Calibration | `CalibratedClassifierCV` isotonic, cv=5 | Raw boosted-tree scores — not trustworthy enough to threshold into tiers |
+| Eval metric | ROC-AUC / PR-AUC / recall | Accuracy — the very metric that masked the old model's failure |
+| BMI | Derived on backend from height+weight | Asking the user for BMI — worse UX, error-prone |
+| Diagnosis claim | Population estimate, never a diagnosis | "Real diagnosis" / auto-write to `assessments` (idea 3/4) — rejected upfront |
+| Lead conversion | Bridge public→clinical + impute cardiac | Letting `predict()` crash on disjoint inputs (silently swallowed) |
+| Borderline flag | Flag within 0.05 of a cut-point | Presenting a hard tier with no uncertainty caveat |
+| Provenance | Stamp `_provenance` into `inputs` JSON | A schema migration / a parallel table — heavier, unnecessary |
+| Proxy constants | Named, centralized in `leads.py` | Magic numbers inside the function — unreviewable |
+| Provenance UI | Doctor-only, ownership-scoped history panel | Broadening the doctor endpoint to other roles — weakens the core scoping rule |
+| Audit storage | DB table `audit_logs` | Flat file — not queryable ("who accessed X?") |
+| Audit content | Metadata only | Logging values — creates a second PII store to secure |
+| Audit scope | Reads **and** writes | Writes only — misses chart-snooping, the key healthcare case |
+| Audit failure mode | Fail-open (never break the action) | Fail-closed — a logging fault could block patient care |
+| Audit instrumentation | Explicit per-route helper calls | Middleware — can't know the precise patient/actor |
+| Monitoring queries | Constant (`IN (...)` + stitch) | N+1 (per-patient query); `joinedload` (loads all assessments) |
+| N+1 regression test | Counter bound to `db.get_bind()` | Listening on `app.database.engine` — vacuous (counts 0, conftest uses its own engine) |
+
+---
+
+*End of guide. Parts 1–9: File 1. Parts 10–17: File 2. Parts 18–23: Phase Three (accuracy,
+honesty, accountability). Two sentences tie it all together — **never trust the model with the
+security boundary; enforce it in the database**, and **never let a model output (or a proxied
+input) claim more certainty than it has; record what was estimated and audit who saw it.***

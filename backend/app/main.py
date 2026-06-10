@@ -44,6 +44,7 @@ if engine.dialect.name == "mysql":
         _ensure_column(conn, "patients", "is_monitored", "is_monitored TINYINT(1) NOT NULL DEFAULT 0")
         _ensure_column(conn, "patients", "monitored_reason", "monitored_reason TEXT")
         _ensure_column(conn, "patients", "monitored_at", "monitored_at DATETIME")
+        _ensure_column(conn, "users", "token_version", "token_version INTEGER NOT NULL DEFAULT 0")
 
 app = FastAPI(title="Cardiology Clinic Platform", version="1.0.0")
 

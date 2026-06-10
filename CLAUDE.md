@@ -152,8 +152,12 @@ The two models answer **different questions** and are trained on **different dat
   `HistGradientBoostingClassifier` wrapped in `CalibratedClassifierCV` (5-fold isotonic) that
   predicts the binary `cardio` target, then maps the calibrated probability to **3 tiers** at
   cut-points `_PUBLIC_TIER_LOW_MAX = 0.30` / `_PUBLIC_TIER_MED_MAX = 0.55`. Returns
-  `{risk_tier (0/1/2), risk_label (Low/Medium/High risk), risk_probability, recommended_action,
-  estimated_fields: []}` — never a `disease_name`/4-class breakdown. Evaluated with **ROC-AUC /
+  `{risk_tier (0/1/2), risk_label (Low/Medium/High risk), risk_probability, borderline,
+  recommended_action, estimated_fields: []}` — never a `disease_name`/4-class breakdown. The
+  `borderline` flag is `True` when the calibrated probability sits within
+  `_PUBLIC_TIER_BORDERLINE_BAND = 0.05` of a cut-point (the tier could flip with small input
+  changes); the public result UI shows a "near a boundary" note. This is only meaningful *because*
+  the model is calibrated. Evaluated with **ROC-AUC /
   PR-AUC / recall, not accuracy** (current hold-out ROC-AUC ≈ 0.81; tiers separate cleanly by
   actual disease rate, ~19% / ~41% / ~79%). This replaced an earlier cardiac-free 4-class model
   that could only hit the ~52% majority-class baseline — risk factors can't recover a subtype that
@@ -190,6 +194,17 @@ still pass straight through. The public tier itself stays in `leads`
 (`predicted_class = risk_tier`, `risk_level = tier label`, no `disease_name`); it is **not** copied
 into `assessments.predicted_class`, which remains the clinical 0–3 encoding.
 
+**Provenance:** the first assessment built from a converted lead stamps an `inputs["_provenance"]`
+block (`derived_from` = `"public_screening"` vs `"clinical_input"`, the `proxied_fields`, the
+`estimated_fields`, and a clinician note) so proxied screening values are never mistaken for
+measured data. It rides inside the existing `inputs` JSON — **no schema migration**. The proxy
+constants (`CHOL_BAND_TO_MGDL`, `GLUC_BAND_TO_FBS`, `_THALACH_AGE_FACTOR`) are named at the top of
+`leads.py` so they're auditable in one place. The **doctor** assessments endpoint
+(`GET /api/doctor/patients/{id}/assessments`) surfaces `provenance` + `estimated_fields`, and
+`PatientDetail.jsx` renders an **Assessment history** panel (doctor-only, ownership-scoped) that
+badges public-screening assessments in amber. Don't weaken that endpoint's doctor-only scoping to
+show history to other roles — that needs a separate, properly-scoped endpoint.
+
 ### Staff write paths — forms only
 
 All writes go through validated form endpoints: `routes/patients.py` (assistant CRUD, search,
@@ -215,9 +230,35 @@ Both take `doctor_id` (scope to one doctor) or `None` (clinic-wide, admin). The 
 (`/api/admin/monitoring`) and doctor (`/api/doctor/monitoring`) endpoints both return
 `{"monitored": [...], "flagged": [...]}`. Read-only, no AI.
 
+Both functions use a **constant-query strategy** (fetch patients, then one `IN (...)` query for
+all their assessments newest-first, then stitch in Python) — **do not reintroduce a per-patient
+assessment query inside the loop** (the old N+1 pattern). `test_monitoring.py` has a regression
+guard that counts queries; it binds the counter to `db.get_bind()` (the test session's engine),
+**not** `app.database.engine`, because conftest uses its own separate engine.
+
+### Audit logging — `services/audit.py` + `audit_logs` table
+
+File 1 records **who did what to which patient record, and when** (File 2 has its own audit log;
+this is File 1's). `record_audit(db, actor, action, target_type, target_id, request)` writes one
+`audit_logs` row. Two load-bearing rules:
+- **Metadata only, never PII** — store the action verb (`patient.view`, `patient.update`,
+  `assessment.create`, `lead.convert`, `auth.login_success/_failure`), the actor's id+role, the
+  target's type+id, and the client IP. **Never** patient names, contact info, or assessment inputs.
+  The audit trail must not become a second store of PII to secure.
+- **Fail-open** — `record_audit` commits its own row and swallows any error (logs it), so an audit
+  fault can never break patient care. A stricter system would fail-closed; this project fails open
+  by choice.
+
+Reads are audited too (viewing a chart is an auditable event), so GET routes call it, not just
+mutations. Calls are **explicit in each route** (not middleware — middleware can't reliably know
+which patient/user a request touched); the accepted tradeoff is that a new sensitive route must
+remember to call `record_audit`. Admins read the trail via `GET /api/admin/audit`
+(`?target_id=` answers "who accessed patient X?"). `audit_logs` is **not** part of File 2's
+read-only surface — keep it off the `v_*` views and the allowlist.
+
 ### Database models — `models/db_models.py`
 
-`users`, `patients`, `assessments`, `leads`. UUID PKs are `String(36)` (`str(uuid.uuid4())`),
+`users`, `patients`, `assessments`, `leads`, `audit_logs`. UUID PKs are `String(36)` (`str(uuid.uuid4())`),
 JSON columns use the generic `JSON` type, timestamps use `server_default=func.now()`.
 `Base.metadata.create_all()` runs on startup in `main.py` — no migration tool. For columns
 added after a table first existed, `main.py` runs a guarded `_ensure_column()` ALTER on
@@ -225,8 +266,10 @@ startup **for MySQL only** (it checks `information_schema` since MySQL lacks
 `ADD COLUMN IF NOT EXISTS`); SQLite test DBs get new columns from the model via `create_all`.
 This is how `assessments.estimated_fields` (which cardiac fields were imputed),
 `leads.converted_patient_id` (the patient a lead became), and `patients.is_monitored` /
-`monitored_reason` / `monitored_at` (manual monitoring flag) were added. List endpoints take
-`limit`/`offset`; unhandled errors hit a global handler that logs and returns a clean 500.
+`monitored_reason` / `monitored_at` (manual monitoring flag) were added. `_ensure_column` is only
+for **columns added to an existing table** — a whole new table (e.g. `audit_logs`) is created by
+`create_all` on next startup with no migration entry. List endpoints take `limit`/`offset`;
+unhandled errors hit a global handler that logs and returns a clean 500.
 
 **These table/column names are an API contract for File 2** — it hardcodes a read-only allowlist
 against `patients`, `assessments`, and `users` (name/role/id only); never `leads` or
@@ -335,3 +378,7 @@ by role via `authService.dashboardFor(role)`.
   `patients`; staff emails need a real TLD.
 - Department contact (`DEPT_*`) must be returned by `/api/public/checkup` and
   `/api/public/department`, including the emergency number.
+- Audit logging is **metadata-only and fail-open** — never log patient PII; never let an audit
+  failure raise. New sensitive routes must call `record_audit` explicitly.
+- Keep the monitoring service **constant-query** (no per-patient assessment query in a loop); keep
+  public tiers (0/1/2) out of `assessments.predicted_class` (clinical 0–3) — they live in `leads`.

@@ -15,9 +15,16 @@ def get_current_user(
     payload = decode_token(credentials.credentials)
     if not payload:
         raise HTTPException(status_code=401, detail="Invalid token")
+    # Reject refresh tokens used as access tokens (defeats short-lived access).
+    if payload.get("type") != "access":
+        raise HTTPException(status_code=401, detail="Invalid token type")
     user = db.query(User).filter(User.id == payload.get("user_id")).first()
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="User not found")
+    # Revocation check: token must carry the user's current version. Bumping
+    # User.token_version instantly invalidates every token issued before the bump.
+    if payload.get("ver", 0) != user.token_version:
+        raise HTTPException(status_code=401, detail="Token revoked")
     return user
 
 
