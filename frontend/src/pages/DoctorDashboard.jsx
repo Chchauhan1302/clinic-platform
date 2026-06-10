@@ -136,17 +136,34 @@ export default function DoctorDashboard() {
                 <p className="text-sm text-slate-400">No assessments recorded.</p>
               ) : (
                 <ul className="space-y-2.5">
-                  {history.map((a) => (
-                    <li key={a.assessment_id} className="flex items-center justify-between border-b border-slate-50 pb-2.5 text-sm last:border-0">
-                      <div>
-                        <p className={`font-semibold ${RISK_COLOR[a.risk_level] || ""}`}>{a.risk_level}</p>
-                        <p className="text-xs text-slate-500">{a.disease_name} · {a.confidence}%</p>
-                      </div>
-                      <span className="text-xs text-slate-400">
-                        {a.created_at ? new Date(a.created_at).toLocaleDateString("en-IN") : ""}
-                      </span>
-                    </li>
-                  ))}
+                  {history.map((a) => {
+                    const isPublic = a.provenance?.derived_from === "public_screening";
+                    return (
+                      <li key={a.assessment_id} className="border-b border-slate-50 pb-2.5 last:border-0">
+                        <div className="flex items-center justify-between text-sm">
+                          <div>
+                            <p className={`font-semibold ${RISK_COLOR[a.risk_level] || ""}`}>{a.risk_level}</p>
+                            <p className="text-xs text-slate-500">{a.disease_name} · {a.confidence}%</p>
+                          </div>
+                          <span className="text-xs text-slate-400">
+                            {a.created_at ? new Date(a.created_at).toLocaleDateString("en-IN") : ""}
+                          </span>
+                        </div>
+
+                        {/* Provenance badge — flags assessments built from a public screening, not measured data */}
+                        {isPublic && (
+                          <div className="mt-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800 ring-1 ring-amber-200">
+                            <span className="font-semibold">Derived from public screening.</span>{" "}
+                            Several clinical fields were proxied or estimated, not measured
+                            {a.provenance?.proxied_fields?.length
+                              ? ` (${a.provenance.proxied_fields.join(", ")})`
+                              : ""}
+                            . Re-assess with real values before relying on this result.
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </>
