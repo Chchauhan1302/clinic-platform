@@ -11,6 +11,11 @@ natural-language query layer.
 > File 1 only ever writes through validated forms; File 2 only ever reads, through a
 > least-privilege database account. They stay cleanly separated.
 
+![Public heart-health self-checkup result](docs/screenshots/public-result-medium-borderline.png)
+
+*The public self-checkup returns a calibrated Low/Medium/High **risk tier**, not a
+diagnosis — and flags results sitting near a tier boundary as borderline.*
+
 ## What it does
 
 - **Public self-checkup** (no login): anyone answers ~11 obtainable questions (age, sex,
@@ -174,6 +179,66 @@ dependency-injected helper (`authErrorHandler.js`) and unit-tested (refresh-and-
 401, logout on refresh failure, no retry loop on the refresh endpoint, no double-retry).
 12 tests across 3 files, run in CI on every push — see
 [`PROJECT_GUIDE.md`](PROJECT_GUIDE.md) Part 25.3.
+
+## Screenshots
+
+### Public self-checkup (no login)
+
+The colour-coded form gives live feedback as you type (green = healthy, amber = worth
+watching, red = outside range), then returns a risk tier with a calibrated probability
+and the department's emergency contact.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/public-checkup-form.png" width="100%" alt="Public checkup form with colour-coded fields"/></td>
+    <td width="50%"><img src="docs/screenshots/public-result-medium-borderline.png" width="100%" alt="Risk result with borderline notice"/></td>
+  </tr>
+  <tr>
+    <td><em>Self-checkup form — live colour-coded validation</em></td>
+    <td><em>Result — risk tier, calibrated probability, borderline notice</em></td>
+  </tr>
+</table>
+
+![Department contact and consent-gated follow-up](docs/screenshots/public-department-consent.png)
+
+*Prominent emergency number; the visitor's details are stored **only** if they tick
+consent — nothing is saved otherwise.*
+
+### Doctor view (scoped to assigned patients)
+
+A doctor sees **only their assigned patients**, a monitoring widget for manually
+flagged and auto-detected "risk trending worse" cases, and per-patient assessment
+history.
+
+![Doctor dashboard with monitoring widget](docs/screenshots/doctor-dashboard-monitoring.png)
+
+### Admin view
+
+Clinic-wide patient assignment, staff management with role badges, lead review, and
+clinic-wide monitoring.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/admin-patients.png" width="100%" alt="Admin patients and doctor assignment"/></td>
+    <td width="50%"><img src="docs/screenshots/admin-staff.png" width="100%" alt="Admin staff management"/></td>
+  </tr>
+  <tr>
+    <td><em>Patients — assign each to a doctor</em></td>
+    <td><em>Staff — role-based accounts</em></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/admin-monitoring.png" width="100%" alt="Clinic-wide monitoring"/></td>
+    <td width="50%"><img src="docs/screenshots/leads.png" width="100%" alt="Leads from public checkups"/></td>
+  </tr>
+  <tr>
+    <td><em>Monitoring — under-observation + risk trending worse</em></td>
+    <td><em>Leads — consented public checkups, convertible to patients</em></td>
+  </tr>
+</table>
+
+### Staff login
+
+![Staff login](docs/screenshots/login.png)
 
 ## Database tables (stable for File 2)
 
