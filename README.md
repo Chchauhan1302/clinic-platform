@@ -77,8 +77,16 @@ trade-off, obstacle, and rejected alternative — is in [`PROJECT_GUIDE.md`](PRO
 - **Accountability.** Every read and write of patient-identifiable data is recorded in an
   `audit_logs` table (metadata only, never the values), readable by admins — so "who
   accessed patient X?" is an answerable question.
+- **Concurrency guarantees live in the database, not in an `if`.** Two write paths used the
+  right lock for their shape: lead conversion uses a **pessimistic** atomic conditional
+  `UPDATE` (must happen exactly once → a double-click can't create two patients from one
+  lead), while patient edits use **optimistic** locking (a `version` counter → a stale edit
+  is rejected with **409** instead of silently overwriting a colleague's change). Optimistic
+  is backward-compatible: clients that don't send a version fall back to last-write-wins.
 - **Portability to SQLite for tests.** `CHAR(36)` UUIDs and generic `JSON` columns (not
-  MySQL-native types) so the whole test suite runs on SQLite with no MySQL required.
+  MySQL-native types) so the whole test suite runs on SQLite with no MySQL required. The
+  exactly-once lead claim is a conditional `UPDATE` (not `SELECT … FOR UPDATE`) precisely so
+  it behaves identically on SQLite and the tests exercise the real path.
 
 ## Tech
 
@@ -162,7 +170,8 @@ DATABASE_URL=sqlite:///./test.db SECRET_KEY=test pytest tests/ -v --cov=app
 Coverage includes: login + role enforcement, the doctor-sees-only-assigned rule, public
 checkup (risk tiers + the borderline flag), consent-gated lead capture, patient CRUD,
 lead-conversion provenance, the audit trail, the token-lifecycle (refresh, type
-enforcement, admin revocation), the monitoring N+1 regression guard, and that
+enforcement, admin revocation), the monitoring N+1 regression guard, the concurrency
+guards (optimistic-lock 409 on stale patient edits, exactly-once lead conversion), and that
 `/api/auth/signup` returns 404 (no public staff signup).
 
 **Frontend** tests use **Vitest + React Testing Library** (jsdom):

@@ -1434,14 +1434,106 @@ and the numbers line up with what training reported. The plots are regenerated, 
 hand-edited — and the README must show the **real** recall printed by the script, never a
 placeholder.
 
+## Part 28 — Database concurrency: two races, two different locks (Hand-off #12)
+
+Two write paths in File 1 have a **check-then-act** gap that two near-simultaneous requests
+can slip through. The fix is the same idea each time — make the safe guarantee live in the
+*database operation*, not in an application-level "if" — but the *kind* of lock differs by
+the shape of the problem. The headline lesson is choosing the right one for each.
+
+### 28.1 — The two races
+- **Double-convert on a lead.** `convert_lead` did `if lead.followed_up: 400` and then,
+  separately, created a `Patient` and set `followed_up = True`. Two requests (a double-click,
+  a retried POST) can both read `followed_up == False` before either writes it, and both
+  create a patient — **one lead becomes two patient records.**
+- **Lost update on a patient edit.** Two staff load the same patient, both edit, both PATCH.
+  The second commit silently overwrites the first; the first editor's change vanishes with no
+  error. This is the classic **lost-update** problem.
+
+### 28.2 — Decision: pessimistic (atomic claim) for lead conversion
+- **Decision.** Replace the read-then-check with a single conditional UPDATE that flips
+  `followed_up` `False → True` and reports how many rows it changed:
+  ```python
+  claimed = db.query(Lead).filter(
+      Lead.id == lead_id, Lead.followed_up == False
+  ).update({"followed_up": True}, synchronize_session=False)
+  if not claimed:           # rows == 0 -> someone else already claimed it
+      db.rollback(); raise HTTPException(400, "Lead has already been converted")
+  ```
+- **Why pessimistic here.** Conversion **must happen exactly once** — the cost of getting it
+  wrong is a duplicate patient, which is real damage. The database guarantees that only one
+  concurrent statement can match `followed_up == False` and change the row; the loser sees
+  `rows == 0` and is rejected. The decision is atomic *at the database*, so there is no window
+  between the check and the act for a second request to exploit.
+- **Why a conditional UPDATE rather than `SELECT … FOR UPDATE`.** `FOR UPDATE` row-locking
+  also works on MySQL, but it is **not portable to SQLite**, and the whole test suite runs on
+  SQLite. The conditional UPDATE gives the identical exactly-once guarantee, needs no new
+  column, and behaves the same on both engines — so the tests still exercise the real code
+  path. The redundant `lead.followed_up = True` later in the function was removed; the claim
+  already set it.
+- **Feature added.** Converting the same lead twice now reliably returns `400` the second
+  time (`test_lead_converts_exactly_once`), and can never produce two patients from one lead.
+
+### 28.3 — Decision: optimistic (version + 409) for patient edits
+- **Decision.** Add an integer `version` counter to `Patient`. `PatientOut` returns it so a
+  client knows what it read; `PatientUpdate` accepts it back. On PATCH, if the client sent a
+  version and it no longer matches the row, reject with **409 Conflict**; otherwise apply the
+  change and increment the counter:
+  ```python
+  expected = data.pop("version", None)
+  if expected is not None and (p.version or 0) != expected:
+      raise HTTPException(409, "This patient was changed by someone else. Reload and try again.")
+  ... apply fields ...
+  p.version = (p.version or 0) + 1
+  ```
+- **Why optimistic here.** Edit conflicts on the same patient are **rare**, and *blocking* a
+  reader for the whole duration of someone else's edit form would hurt UX for no real benefit.
+  Optimistic locking lets both editors proceed freely and only intervenes at the moment of
+  the conflicting write — it **detects** the stale write instead of preventing concurrency.
+  The second writer gets a clean 409 ("reload and try again") rather than silently clobbering
+  the first.
+- **Why backward-compatible.** If a client doesn't send `version`, the check is skipped and
+  the behaviour falls back to last-write-wins — so old/other clients keep working and the
+  guarantee protects exactly the clients that opt in by round-tripping the token.
+- **Migration.** `version` is a new column on the existing `patients` table, so — like
+  `token_version` (Part 24) — it is added by a guarded `_ensure_column` ALTER on MySQL
+  startup; SQLite test DBs get it from `create_all`. No migration tool.
+- **Feature added.** A stale edit is now rejected with 409 instead of overwriting
+  (`test_stale_version_is_rejected_409`); every successful edit bumps the version
+  (`test_update_increments_version`); versionless edits still succeed
+  (`test_update_without_version_still_works`).
+- **Follow-up (frontend).** For the lock to protect real users and not just be *available*,
+  the patient edit form should read `patient.version`, send it in the PATCH body, and on a 409
+  show a "this record changed — reload" message. The backend already defends any client that
+  sends a version; wiring the form is a small, separable follow-up.
+
+### 28.4 — The transferable idea
+The same root cause — *check-then-act across two statements* — has two correct fixes, and
+which one to reach for depends on the cost of a conflict and how often it happens:
+
+| | Lead conversion | Patient edit |
+|---|---|---|
+| Frequency of conflict | rare, but catastrophic (duplicate record) | rare, recoverable (lost edit) |
+| Strategy | **Pessimistic** — block the second writer | **Optimistic** — let both run, detect the stale one |
+| Mechanism | atomic conditional `UPDATE` (rows affected) | `version` counter compared on write → 409 |
+| On conflict | loser gets 400 | loser gets 409 "reload" |
+
+Knowing *which* lock fits *which* problem — and that the guarantee must live in the database
+operation, never in an application-level `if` — is the systems-thinking signal this hand-off
+is about. All changes are backward-compatible; 61 backend tests pass (56 + 5 new in
+`backend/tests/test_concurrency.py`).
+
 ---
 
 *End of guide. Parts 1–9: File 1. Parts 10–17: File 2. Parts 18–23: Phase Three (accuracy,
 honesty, accountability). Parts 24–26: hardening the auth lifecycle and adding full-stack
-test coverage. Part 27: evaluating the screener honestly and being able to defend it. Four
-sentences tie it all together — **never trust the model with the security boundary; enforce
-it in the database**; **never let a model output (or a proxied input) claim more certainty
-than it has; record what was estimated and audit who saw it**; **make the credentials
-short-lived and revocable, and make the bug-prone logic testable by isolating it**; and
-**measure an ML feature by the metric that matches its real-world stakes — for a screener,
-sensitivity over accuracy — and show the evidence rather than asserting a number.***
+test coverage. Part 27: evaluating the screener honestly and being able to defend it. Part 28:
+closing the two concurrency races with the right lock for each. Five sentences tie it all
+together — **never trust the model with the security boundary; enforce it in the database**;
+**never let a model output (or a proxied input) claim more certainty than it has; record what
+was estimated and audit who saw it**; **make the credentials short-lived and revocable, and
+make the bug-prone logic testable by isolating it**; **measure an ML feature by the metric
+that matches its real-world stakes — for a screener, sensitivity over accuracy — and show the
+evidence rather than asserting a number**; and **put concurrency guarantees in the database
+operation itself, choosing pessimistic locking when an action must happen exactly once and
+optimistic locking when conflicts are rare but silent overwrites are unacceptable.***

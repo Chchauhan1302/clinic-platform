@@ -85,8 +85,21 @@ def update_patient(
     if new_status in ("discharged", "deceased") and p.admission_status not in ("discharged", "deceased"):
         p.discharged_at = datetime.utcnow()
 
+    # Optimistic locking: if the client sent the version it read, reject the write
+    # when the row has changed since (someone else edited it first). Detects the
+    # lost-update problem instead of silently overwriting. If no version is sent,
+    # fall back to last-write-wins for backward compatibility.
+    expected = data.pop("version", None)
+    if expected is not None and (p.version or 0) != expected:
+        raise HTTPException(
+            status_code=409,
+            detail="This patient was changed by someone else. Reload and try again.",
+        )
+
     for k, v in data.items():
         setattr(p, k, v)
+    p.version = (p.version or 0) + 1
+
     db.commit()
     db.refresh(p)
     record_audit(db, user, "patient.update", "patient", p.id, request)

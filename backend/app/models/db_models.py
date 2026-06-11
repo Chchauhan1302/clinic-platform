@@ -59,6 +59,7 @@ class Patient(Base):
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    version = Column(Integer, default=0, nullable=False)  # optimistic-lock counter
 
     assessments = relationship("Assessment", back_populates="patient", cascade="all, delete-orphan")
 

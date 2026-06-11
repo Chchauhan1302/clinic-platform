@@ -22,6 +22,7 @@ class PatientUpdate(BaseModel):
     room_number: Optional[str] = None
     admission_status: Optional[str] = None   # outpatient|admitted|discharged|deceased
     notes: Optional[str] = None
+    version: Optional[int] = None   # optimistic-lock token the client last read
 
 
 class MonitorRequest(BaseModel):
@@ -42,6 +43,7 @@ class PatientOut(BaseModel):
     assigned_doctor_id: Optional[str]
     is_monitored: bool = False
     monitored_reason: Optional[str] = None
+    version: int = 0
     created_at: datetime
 
     class Config:

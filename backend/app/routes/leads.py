@@ -101,7 +101,15 @@ def convert_lead(
     lead = db.query(Lead).filter(Lead.id == lead_id).first()
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
-    if lead.followed_up:
+
+    # Atomic claim: flip followed_up False->True in a single conditional UPDATE.
+    # Only ONE concurrent request can win this (rows==1); a double-click or race
+    # loses (rows==0) and is rejected. Prevents creating two patients from one lead.
+    claimed = db.query(Lead).filter(
+        Lead.id == lead_id, Lead.followed_up == False  # noqa: E712
+    ).update({"followed_up": True}, synchronize_session=False)
+    if not claimed:
+        db.rollback()
         raise HTTPException(status_code=400, detail="Lead has already been converted")
 
     inputs = lead.inputs or {}
@@ -163,7 +171,6 @@ def convert_lead(
     except Exception:
         pass  # conversion succeeds even if the first assessment can't be created
 
-    lead.followed_up = True
     lead.converted_patient_id = patient.id
     db.commit()
     db.refresh(patient)
