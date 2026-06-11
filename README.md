@@ -11,10 +11,11 @@ natural-language query layer.
 > File 1 only ever writes through validated forms; File 2 only ever reads, through a
 > least-privilege database account. They stay cleanly separated.
 
-![Public heart-health self-checkup result](docs/screenshots/public-result-medium-borderline.png)
-
-*The public self-checkup returns a calibrated Low/Medium/High **risk tier**, not a
-diagnosis — and flags results sitting near a tier boundary as borderline.*
+<p align="center">
+  <img src="docs/screenshots/public-result-medium-borderline.png" width="70%" alt="Public heart-health self-checkup result"/><br/>
+  <em>The public self-checkup returns a calibrated Low/Medium/High <strong>risk tier</strong>,
+  not a diagnosis — and flags results sitting near a tier boundary as borderline.</em>
+</p>
 
 ## What it does
 
@@ -94,32 +95,6 @@ trade-off, obstacle, and rejected alternative — is in [`PROJECT_GUIDE.md`](PRO
   set `ALLOWED_ORIGINS` for your deployed frontend.
 - **File 2 (`mcp_query_server/`)**: FastAPI, LangGraph + LangChain (`ChatOpenAI` gpt-4o-mini),
   `sqlparse` guard, `mysql-connector-python` — a read-only NL→SQL service on port 8100.
-
-## Model evaluation
-
-The public screener is evaluated on a held-out 20% test split (stratified). It is a
-**risk-factor screener, not a diagnostic** — so it is measured by ranking quality
-(ROC-AUC) and, most importantly, **sensitivity/recall**: of the people who truly have
-elevated cardiovascular risk, how many does it flag? For a screener, a missed case
-(false negative) is far more costly than a false alarm, so the tier thresholds are
-deliberately tuned toward flagging rather than dismissing.
-
-<table>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/confusion-matrix.png" width="100%" alt="Confusion matrix at the screening operating point"/></td>
-    <td width="50%"><img src="docs/screenshots/roc-curve.png" width="100%" alt="ROC curve, AUC ~0.81"/></td>
-  </tr>
-  <tr>
-    <td><em>Confusion matrix at the screening operating point (flag if risk ≥ 0.30). Sensitivity ≈ 88%.</em></td>
-    <td><em>ROC curve — AUC ≈ 0.81 (ranking quality on held-out data).</em></td>
-  </tr>
-</table>
-
-![Actual disease rate per risk tier](docs/screenshots/risk-tier-rates.png)
-
-*Actual CVD rate rises monotonically across the Low → Medium → High tiers (≈19% → 41% →
-79%), confirming the tiers carry real signal. The screener is informational only — every
-public result recommends professional follow-up and is never presented as a diagnosis.*
 
 ## Run with Docker
 
@@ -208,11 +183,15 @@ dependency-injected helper (`authErrorHandler.js`) and unit-tested (refresh-and-
 
 ## Screenshots
 
+A quick visual tour — public self-checkup, the role-scoped staff views, and the
+model-evaluation plots behind the risk screener.
+
 ### Public self-checkup (no login)
 
 The colour-coded form gives live feedback as you type (green = healthy, amber = worth
-watching, red = outside range), then returns a risk tier with a calibrated probability
-and the department's emergency contact.
+watching, red = outside range), then returns a **risk tier** with a calibrated
+probability — informational only, never a diagnosis. Results near a tier boundary are
+flagged as borderline. The visitor's details are stored **only** if they tick consent.
 
 <table>
   <tr>
@@ -220,27 +199,27 @@ and the department's emergency contact.
     <td width="50%"><img src="docs/screenshots/public-result-medium-borderline.png" width="100%" alt="Risk result with borderline notice"/></td>
   </tr>
   <tr>
-    <td><em>Self-checkup form — live colour-coded validation</em></td>
-    <td><em>Result — risk tier, calibrated probability, borderline notice</em></td>
+    <td align="center"><em>Self-checkup — live colour-coded validation</em></td>
+    <td align="center"><em>Result — risk tier, calibrated probability, borderline notice</em></td>
   </tr>
 </table>
 
-![Department contact and consent-gated follow-up](docs/screenshots/public-department-consent.png)
+<p align="center">
+  <img src="docs/screenshots/public-department-consent.png" width="70%" alt="Department contact and consent-gated follow-up"/><br/>
+  <em>Prominent emergency number; details saved only on explicit consent.</em>
+</p>
 
-*Prominent emergency number; the visitor's details are stored **only** if they tick
-consent — nothing is saved otherwise.*
+### Staff — role-scoped views
 
-### Doctor view (scoped to assigned patients)
+A **doctor** sees only their assigned patients, a monitoring widget (manually flagged +
+auto-detected "risk trending worse"), and per-patient assessment history.
 
-A doctor sees **only their assigned patients**, a monitoring widget for manually
-flagged and auto-detected "risk trending worse" cases, and per-patient assessment
-history.
+<p align="center">
+  <img src="docs/screenshots/doctor-dashboard-monitoring.png" width="85%" alt="Doctor dashboard with monitoring widget"/><br/>
+  <em>Doctor dashboard — scoped to assigned patients, with the monitoring widget.</em>
+</p>
 
-![Doctor dashboard with monitoring widget](docs/screenshots/doctor-dashboard-monitoring.png)
-
-### Admin view
-
-Clinic-wide patient assignment, staff management with role badges, lead review, and
+An **admin** assigns patients to doctors, manages staff, reviews leads, and sees
 clinic-wide monitoring.
 
 <table>
@@ -249,22 +228,51 @@ clinic-wide monitoring.
     <td width="50%"><img src="docs/screenshots/admin-staff.png" width="100%" alt="Admin staff management"/></td>
   </tr>
   <tr>
-    <td><em>Patients — assign each to a doctor</em></td>
-    <td><em>Staff — role-based accounts</em></td>
+    <td align="center"><em>Patients — assign each to a doctor</em></td>
+    <td align="center"><em>Staff — role-based accounts</em></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshots/admin-monitoring.png" width="100%" alt="Clinic-wide monitoring"/></td>
     <td width="50%"><img src="docs/screenshots/leads.png" width="100%" alt="Leads from public checkups"/></td>
   </tr>
   <tr>
-    <td><em>Monitoring — under-observation + risk trending worse</em></td>
-    <td><em>Leads — consented public checkups, convertible to patients</em></td>
+    <td align="center"><em>Monitoring — under observation + risk trending worse</em></td>
+    <td align="center"><em>Leads — consented public checkups, convertible to patients</em></td>
   </tr>
 </table>
 
-### Staff login
+<p align="center">
+  <img src="docs/screenshots/login.png" width="55%" alt="Staff login"/><br/>
+  <em>Staff login (the public self-checkup needs no account).</em>
+</p>
 
-![Staff login](docs/screenshots/login.png)
+## Model evaluation
+
+The public screener is evaluated on a held-out 20% test split (stratified). It is a
+**risk-factor screener, not a diagnostic** — so it is judged by ranking quality
+(ROC-AUC ≈ 0.81) and, above all, **sensitivity/recall**: of the people who truly have
+elevated cardiovascular risk, how many does it flag? For a screener a missed case is far
+costlier than a false alarm, so the tier thresholds are deliberately tuned toward
+flagging rather than dismissing. (Regenerate these with
+`backend/app/ml/evaluate_public_model.py`.)
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/confusion-matrix.png" width="100%" alt="Confusion matrix at the screening operating point"/></td>
+    <td width="50%"><img src="docs/screenshots/roc-curve.png" width="100%" alt="ROC curve, AUC ~0.81"/></td>
+  </tr>
+  <tr>
+    <td align="center"><em>Confusion matrix at the screening operating point (flag if risk ≥ 0.30) — sensitivity ≈ 88%.</em></td>
+    <td align="center"><em>ROC curve — ranking quality on held-out data.</em></td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/risk-tier-rates.png" width="60%" alt="Actual disease rate per risk tier"/><br/>
+  <em>Actual CVD rate rises monotonically Low → Medium → High, confirming the tiers carry
+  real signal. The screener is informational only and always recommends professional
+  follow-up.</em>
+</p>
 
 ## Database tables (stable for File 2)
 
