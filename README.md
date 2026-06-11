@@ -95,6 +95,32 @@ trade-off, obstacle, and rejected alternative — is in [`PROJECT_GUIDE.md`](PRO
 - **File 2 (`mcp_query_server/`)**: FastAPI, LangGraph + LangChain (`ChatOpenAI` gpt-4o-mini),
   `sqlparse` guard, `mysql-connector-python` — a read-only NL→SQL service on port 8100.
 
+## Model evaluation
+
+The public screener is evaluated on a held-out 20% test split (stratified). It is a
+**risk-factor screener, not a diagnostic** — so it is measured by ranking quality
+(ROC-AUC) and, most importantly, **sensitivity/recall**: of the people who truly have
+elevated cardiovascular risk, how many does it flag? For a screener, a missed case
+(false negative) is far more costly than a false alarm, so the tier thresholds are
+deliberately tuned toward flagging rather than dismissing.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/confusion-matrix.png" width="100%" alt="Confusion matrix at the screening operating point"/></td>
+    <td width="50%"><img src="docs/screenshots/roc-curve.png" width="100%" alt="ROC curve, AUC ~0.81"/></td>
+  </tr>
+  <tr>
+    <td><em>Confusion matrix at the screening operating point (flag if risk ≥ 0.30). Sensitivity ≈ 88%.</em></td>
+    <td><em>ROC curve — AUC ≈ 0.81 (ranking quality on held-out data).</em></td>
+  </tr>
+</table>
+
+![Actual disease rate per risk tier](docs/screenshots/risk-tier-rates.png)
+
+*Actual CVD rate rises monotonically across the Low → Medium → High tiers (≈19% → 41% →
+79%), confirming the tiers carry real signal. The screener is informational only — every
+public result recommends professional follow-up and is never presented as a diagnosis.*
+
 ## Run with Docker
 
 ```bash

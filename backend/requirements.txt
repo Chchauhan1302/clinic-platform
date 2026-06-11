@@ -17,6 +17,7 @@ scikit-learn==1.8.0
 scipy==1.17.1
 numpy==2.4.6
 pandas>=2.2.2
+matplotlib>=3.7   # offline model-evaluation plots (app/ml/evaluate_public_model.py)
 pytest==7.4.3
 httpx==0.25.2
 pytest-cov==4.1.0
