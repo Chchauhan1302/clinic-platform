@@ -17,3 +17,5 @@ ENV/
 .DS_Store
 backend/app/ml/cardio_train.csv
 backend/app/ml/public_risk_dataset.csv
+# machine-specific port remaps (e.g. host 3307 clash) — never commit
+docker-compose.override.yml

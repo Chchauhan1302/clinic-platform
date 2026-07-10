@@ -9,5 +9,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 EXPOSE 8000
-# No --reload in production; run a few workers for concurrency.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+# No --reload in production. Binds $PORT when the platform injects one (Render,
+# Railway, etc.), else 8000. WEB_CONCURRENCY defaults to 1 worker: each worker
+# loads sklearn + pandas + both models, and small instances (e.g. Render free,
+# 512 MB) OOM with several copies. Raise it on bigger machines.
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-1}"]

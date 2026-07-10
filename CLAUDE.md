@@ -31,12 +31,15 @@ read-only. File 1 owns the schema; File 2 reads a hardened view surface over it.
 - **`pydantic[email]`** is required — schemas use `EmailStr`, which needs `email-validator`.
 - **Staff emails must use a real TLD.** `EmailStr`/email-validator rejects reserved domains
   like `.local` and `.example` (422). `seed_admin.py` therefore seeds `admin@clinic.com`.
-- Two model files in `backend/app/ml/`, both **git-ignored** (`*.pkl`) and both `(model, scaler)`
-  tuples — always `model, scaler = joblib.load(...)`:
+- Two model files in `backend/app/ml/`, both `(model, scaler)` tuples — always
+  `model, scaler = joblib.load(...)`:
   `heart_disease_multiclass_model.pkl` (clinical, 21 features; copy in from the heart-disease
   project) and `heart_disease_public_model.pkl` (the **risk-tier public screener**, 10 objective
   features trained on the Kaggle dataset; regenerate with `python app/ml/prepare_public_dataset.py`
-  then `python app/ml/train_public_model.py`). See the two-models section below.
+  then `python app/ml/train_public_model.py`). `*.pkl` is in `.gitignore`, but these two are
+  **force-added and tracked** so GitHub-based deploys (Render builds the backend image from the
+  repo — see `DEPLOYMENT.md`) get a working model; after retraining, the new `.pkl` shows up as a
+  normal modification to commit. See the two-models section below.
 - `backend/app/core/config.py` has **no defaults** for `DATABASE_URL` / `SECRET_KEY`;
   they must come from `backend/.env` or environment variables, or import fails.
 

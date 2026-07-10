@@ -1,0 +1,38 @@
+# Render blueprint: deploys the File 1 backend as a free-tier Docker web service.
+# In the Render dashboard: New → Blueprint → pick this repo. After it's created,
+# fill in the two `sync: false` env vars (DATABASE_URL, ALLOWED_ORIGINS) by hand.
+#
+# File 2 (mcp_query_server) is deliberately NOT deployed — it needs a funded
+# OPENAI_API_KEY; the clinic app works fully without it (Ask DB page excepted).
+# The frontend is NOT deployed here either — it goes to Vercel (see DEPLOYMENT.md).
+services:
+  - type: web
+    name: clinic-backend
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile.prod
+    healthCheckPath: /health
+    envVars:
+      # Aiven MySQL URL, incl. the ssl_ca query param — see DEPLOYMENT.md step 2.
+      - key: DATABASE_URL
+        sync: false
+      # Your Vercel frontend origin, e.g. https://clinic-platform.vercel.app
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true   # Render generates a long random value
+      - key: ALGORITHM
+        value: HS256
+      - key: WEB_CONCURRENCY
+        value: "1"            # free tier is 512 MB; each worker loads both models
+      - key: DEPT_NAME
+        value: Cardiology Department
+      - key: DEPT_PHONE
+        value: +91-11-4000-0000
+      - key: DEPT_EMERGENCY
+        value: +91-11-4000-9999
+      - key: DEPT_EMAIL
+        value: cardiology@clinic.com
+      - key: DEPT_ADDRESS
+        value: 2nd Floor, Heart Care Wing, City Hospital, New Delhi
