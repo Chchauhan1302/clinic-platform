@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useState, useRef, useEffect } from "react";
 import { Link } from "react-router-dom";
-import apiClient from "../services/apiClient";
+import apiClient, { describeApiError, SLOW_REQUEST_HINT_MS } from "../services/apiClient";
 import { PublicRiskResult } from "../components/RiskResult";
 import DepartmentContact from "../components/DepartmentContact";
 import Brand, { HeartIcon } from "../components/Brand";
@@ -30,7 +30,11 @@ export default function PublicCheckup() {
   const [showMissing, setShowMissing] = useState(false);
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [slow, setSlow] = useState(false);   // request is taking long enough to explain itself
   const [error, setError] = useState("");
+  const slowTimer = useRef(null);
+
+  useEffect(() => () => clearTimeout(slowTimer.current), []);
 
   const [consent, setConsent] = useState(false);
   const [lead, setLead] = useState({ contact_name: "", contact_phone: "", contact_email: "" });
@@ -60,14 +64,18 @@ export default function PublicCheckup() {
     }
     setLoading(true);
     setError("");
+    setSlow(false);
+    slowTimer.current = setTimeout(() => setSlow(true), SLOW_REQUEST_HINT_MS);
     try {
       const res = await apiClient.post("/api/public/checkup", toPublicPayload(form));
       setResult(res.data);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
-      setError(err.response?.data?.detail || "Could not run the checkup. Please check your inputs.");
+      setError(describeApiError(err, "Could not run the checkup. Please check your inputs."));
     } finally {
+      clearTimeout(slowTimer.current);
       setLoading(false);
+      setSlow(false);
     }
   };
 
@@ -236,6 +244,12 @@ export default function PublicCheckup() {
             <button onClick={next} className="btn-dark">Next →</button>
           )}
         </div>
+
+        {slow && (
+          <p className="mt-4 text-center text-sm text-slate-500">
+            Still working — the server may be waking up after a quiet period. This can take up to a minute.
+          </p>
+        )}
 
         <p className="mt-5 text-center text-xs text-slate-400">
           Colour guidance is general and not a substitute for professional medical advice.

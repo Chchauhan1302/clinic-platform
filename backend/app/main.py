@@ -1,10 +1,13 @@
+import asyncio
 import logging
 import time
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.database import engine, Base
 from app.core.config import settings
@@ -17,7 +20,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("clinic")
 
-Base.metadata.create_all(bind=engine)
+# The database may still be booting (docker compose, a platform restart). Retry a few
+# times before giving up — but give up we must, rather than block forever. See lifespan().
+DB_INIT_ATTEMPTS = 5
+DB_INIT_BACKOFF_SECONDS = 3
 
 
 def _ensure_column(conn, table: str, column: str, ddl: str):
@@ -36,18 +42,55 @@ def _ensure_column(conn, table: str, column: str, ddl: str):
         logger.info("migration: added %s.%s", table, column)
 
 
-# Lightweight startup migrations for columns added after the tables first existed.
-if engine.dialect.name == "mysql":
-    with engine.begin() as conn:
-        _ensure_column(conn, "assessments", "estimated_fields", "estimated_fields JSON")
-        _ensure_column(conn, "leads", "converted_patient_id", "converted_patient_id CHAR(36)")
-        _ensure_column(conn, "patients", "is_monitored", "is_monitored TINYINT(1) NOT NULL DEFAULT 0")
-        _ensure_column(conn, "patients", "monitored_reason", "monitored_reason TEXT")
-        _ensure_column(conn, "patients", "monitored_at", "monitored_at DATETIME")
-        _ensure_column(conn, "users", "token_version", "token_version INTEGER NOT NULL DEFAULT 0")
-        _ensure_column(conn, "patients", "version", "version INTEGER NOT NULL DEFAULT 0")
+def _init_schema():
+    """create_all + the lightweight migrations for columns added after their table
+    first existed. Raises if the database is unreachable — the caller decides what
+    that means."""
+    Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "mysql":
+        with engine.begin() as conn:
+            _ensure_column(conn, "assessments", "estimated_fields", "estimated_fields JSON")
+            _ensure_column(conn, "leads", "converted_patient_id", "converted_patient_id CHAR(36)")
+            _ensure_column(conn, "patients", "is_monitored", "is_monitored TINYINT(1) NOT NULL DEFAULT 0")
+            _ensure_column(conn, "patients", "monitored_reason", "monitored_reason TEXT")
+            _ensure_column(conn, "patients", "monitored_at", "monitored_at DATETIME")
+            _ensure_column(conn, "users", "token_version", "token_version INTEGER NOT NULL DEFAULT 0")
+            _ensure_column(conn, "patients", "version", "version INTEGER NOT NULL DEFAULT 0")
 
-app = FastAPI(title="Cardiology Clinic Platform", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Set up the schema at startup — deliberately NOT at import time.
+
+    If schema setup runs at import and the database is unreachable, the process dies
+    before it can serve anything. The hosting platform's edge then accepts connections
+    and holds them open with no upstream to answer, so a database outage presents to
+    users as an app that hangs forever rather than one that says it is down — the
+    hardest possible failure to diagnose. Instead: retry briefly (the DB may just be
+    starting), then boot anyway and serve DEGRADED, where /health returns 503 and
+    DB-backed routes fail fast with 503 (see database_unavailable_handler)."""
+    for attempt in range(1, DB_INIT_ATTEMPTS + 1):
+        try:
+            _init_schema()
+            logger.info("startup: database schema ready")
+            break
+        except Exception:
+            if attempt == DB_INIT_ATTEMPTS:
+                logger.exception(
+                    "startup: database unreachable after %d attempts — serving in DEGRADED mode "
+                    "(check DATABASE_URL; /health will report 503)",
+                    DB_INIT_ATTEMPTS,
+                )
+            else:
+                logger.warning(
+                    "startup: database not ready (attempt %d/%d), retrying in %ds",
+                    attempt, DB_INIT_ATTEMPTS, DB_INIT_BACKOFF_SECONDS,
+                )
+                await asyncio.sleep(DB_INIT_BACKOFF_SECONDS)
+    yield
+
+
+app = FastAPI(title="Cardiology Clinic Platform", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -65,6 +108,23 @@ async def log_requests(request: Request, call_next):
     elapsed_ms = (time.perf_counter() - start) * 1000
     logger.info("%s %s -> %s (%.0fms)", request.method, request.url.path, response.status_code, elapsed_ms)
     return response
+
+
+@app.exception_handler(OperationalError)
+@app.exception_handler(InterfaceError)
+async def database_unavailable_handler(request: Request, exc: Exception):
+    """The database is unreachable (down, deleted, or wrong DATABASE_URL). Say so with a
+    503 rather than a generic 500: this is infrastructure being absent, not a bug in the
+    request, and the client needs to know it's worth retrying. Only connectivity errors
+    land here — ProgrammingError/IntegrityError are real faults and still fall through to
+    the 500 handler below."""
+    logger.error(
+        "database unavailable on %s %s: %s", request.method, request.url.path, type(exc).__name__
+    )
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The service is temporarily unable to reach its database. Please try again shortly."},
+    )
 
 
 @app.exception_handler(Exception)
