@@ -12,6 +12,10 @@ services:
     plan: free
     rootDir: backend
     dockerfilePath: ./Dockerfile.prod
+    # Declared explicitly, not left to the platform default: this service silently stopped
+    # building pushes to main and sat crash-looping an old commit for hours while new fixes
+    # went nowhere. State the intent in the blueprint so it is visible and reviewable.
+    autoDeploy: true
     # Liveness, NOT readiness. /health reports database connectivity and returns 503 when
     # the DB is unreachable — pointing the platform health check at it would mean a database
     # outage makes Render declare the instance unhealthy and stop routing to it entirely, so
