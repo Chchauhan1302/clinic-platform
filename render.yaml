@@ -12,7 +12,12 @@ services:
     plan: free
     rootDir: backend
     dockerfilePath: ./Dockerfile.prod
-    healthCheckPath: /health
+    # Liveness, NOT readiness. /health reports database connectivity and returns 503 when
+    # the DB is unreachable — pointing the platform health check at it would mean a database
+    # outage makes Render declare the instance unhealthy and stop routing to it entirely, so
+    # even the DB-free public screener would go dark and every request would hang. /livez
+    # answers "the process is up", which is what decides whether to send it traffic.
+    healthCheckPath: /livez
     envVars:
       # Aiven MySQL URL, incl. the ssl_ca query param — see DEPLOYMENT.md step 2.
       - key: DATABASE_URL

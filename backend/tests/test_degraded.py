@@ -41,6 +41,17 @@ def test_import_does_not_require_a_database():
     importlib.reload(main_module)      # restore a clean module for anything importing later
 
 
+def test_livez_stays_200_when_database_unreachable(client):
+    """The platform's health check points at /livez (render.yaml). It MUST stay 2xx through
+    a database outage: a health check that fails makes the host stop routing traffic to the
+    instance, so nothing answers at all and the outage becomes an infinite hang — the very
+    thing we are fixing. Liveness answers 'is the process up', not 'is the DB up'."""
+    with patch.object(main_module.engine, "connect", side_effect=_db_down):
+        res = client.get("/livez")
+    assert res.status_code == 200
+    assert res.json()["status"] == "alive"
+
+
 def test_health_reports_503_when_database_unreachable(client):
     with patch.object(main_module.engine, "connect", side_effect=_db_down):
         res = client.get("/health")

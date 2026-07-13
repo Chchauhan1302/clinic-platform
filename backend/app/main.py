@@ -142,6 +142,20 @@ app.include_router(admin.router)
 app.include_router(leads.router)
 
 
+@app.get("/livez")
+def livez():
+    """LIVENESS — is this process up? Never touches the database, so it is always 200
+    while we can answer at all.
+
+    This is what the hosting platform's health check must point at. Gating liveness on the
+    database would mean a database outage takes the entire app OFF the network — the
+    platform sees an unhealthy instance and stops routing to it, so nothing answers at all,
+    not even the routes that need no database (the public screener). The outage would then
+    present as an infinite hang rather than a clear error, which is the exact failure this
+    endpoint exists to prevent. Readiness — 'can I reach the DB?' — is /health below."""
+    return {"status": "alive"}
+
+
 @app.get("/health")
 def health():
     """Liveness + DB connectivity. Returns 503 if the database is unreachable so
