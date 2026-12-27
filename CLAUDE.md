@@ -42,6 +42,15 @@ read-only. File 1 owns the schema; File 2 reads a hardened view surface over it.
   normal modification to commit. See the two-models section below.
 - `backend/app/core/config.py` has **no defaults** for `DATABASE_URL` / `SECRET_KEY`;
   they must come from `backend/.env` or environment variables, or import fails.
+- **Production** (free tier, runbook in `DEPLOYMENT.md`): Vercel (frontend, root dir `frontend`,
+  `VITE_API_URL` baked in at build time), Render (backend via `render.yaml`, health check
+  **`/livez`**), and **TiDB Cloud Starter** (MySQL-compatible; it replaced Aiven when Aiven ended
+  free MySQL in Dec 2026). The production `DATABASE_URL` is
+  `mysql+pymysql://<prefix>.root:PASS@gateway01.us-west-2.prod.aws.tidbcloud.com:4000/clinicdb?ssl_ca=/etc/ssl/certs/ca-certificates.crt&ssl_verify_cert=true&ssl_verify_identity=true`.
+  It uses the system CA bundle, so no cert file is committed. Keep the schema **vendor-portable**
+  (no stored procedures, triggers or MySQL-only column types): that's what made the host swap a
+  URL change. On TiDB Starter, every DB user name needs the cluster prefix, which matters if
+  File 2's `clinic_readonly` user is ever created there.
 
 ## Running locally
 
@@ -302,7 +311,11 @@ on **the views only**. That account has no base-table grants, so it physically c
 schema changes — and keep `backend/db/schema_manifest.json` (the machine-readable column/enum
 contract File 2 loads to ground its NL→SQL) in sync with it. See **`FILE2_READINESS.md`** for
 the full connection guide, isolation proof, and suggested File-2 shape. The backend's
-`GET /health` returns `200`/`503` with DB connectivity for readiness polling; CORS origins come
+`GET /health` returns `200`/`503` with DB connectivity for readiness polling, and `GET /livez`
+always returns `200` (process liveness, never touches the DB). The **platform health check must
+use `/livez`**: gating it on `/health` lets a DB outage take down even the DB-free public
+screener. If the DB is unreachable at startup, the lifespan handler retries, then serves in
+degraded mode (DB routes return 503, the public checkup still works). CORS origins come
 from the `ALLOWED_ORIGINS` env var (comma-separated, defaults to the local dev frontend).
 
 ### File 2 — the read-only NL→SQL query server — `mcp_query_server/`

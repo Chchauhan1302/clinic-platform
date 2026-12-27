@@ -23,7 +23,8 @@ services:
     # answers "the process is up", which is what decides whether to send it traffic.
     healthCheckPath: /livez
     envVars:
-      # Aiven MySQL URL, incl. the ssl_ca query param — see DEPLOYMENT.md step 2.
+      # TiDB Cloud Starter (MySQL-compatible) URL: mysql+pymysql://…:4000/clinicdb plus the
+      # ssl_ca=/etc/ssl/certs/ca-certificates.crt TLS params. See DEPLOYMENT.md step 1.
       - key: DATABASE_URL
         sync: false
       # Your Vercel frontend origin, e.g. https://clinic-platform.vercel.app

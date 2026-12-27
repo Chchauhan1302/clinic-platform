@@ -11,6 +11,10 @@ natural-language query layer.
 > File 1 only ever writes through validated forms; File 2 only ever reads, through a
 > least-privilege database account. They stay cleanly separated.
 
+**Live demo:** https://cardio-clinic-platform.vercel.app. It runs on free hosting (Vercel +
+Render + TiDB Cloud Starter), so the first visit after about 15 idle minutes takes roughly a
+minute while the backend wakes. See [`DEPLOYMENT.md`](DEPLOYMENT.md) for how it's deployed.
+
 <p align="center">
   <img src="docs/screenshots/public-result-medium-borderline.png" width="70%" alt="Public heart-health self-checkup result"/><br/>
   <em>The public self-checkup returns a calibrated Low/Medium/High <strong>risk tier</strong>,
@@ -99,8 +103,10 @@ trade-off, obstacle, and rejected alternative — is in [`PROJECT_GUIDE.md`](PRO
   trained on the ~70k-row Kaggle Cardiovascular dataset; feature order fixed and the two
   feature sets deliberately disjoint
 - **Infra**: Docker Compose (MySQL + backend + frontend + mcp_query_server), GitHub Actions
-  CI. A `backend/Dockerfile.prod` (no `--reload`, multiple workers) is provided for deployment;
-  set `ALLOWED_ORIGINS` for your deployed frontend.
+  CI. `backend/Dockerfile.prod` (no `--reload`, binds the platform's `$PORT`, one worker by
+  default because each worker loads both models) is the production image. It's deployed free on
+  Vercel (frontend), Render (backend) and TiDB Cloud Starter (MySQL-compatible database). See
+  [`DEPLOYMENT.md`](DEPLOYMENT.md). Set `ALLOWED_ORIGINS` to your deployed frontend.
 - **File 2 (`mcp_query_server/`)**: FastAPI, LangGraph + LangChain (`ChatOpenAI` gpt-4o-mini),
   `sqlparse` guard, `mysql-connector-python` — a read-only NL→SQL service on port 8100.
 
@@ -171,8 +177,10 @@ Coverage includes: login + role enforcement, the doctor-sees-only-assigned rule,
 checkup (risk tiers + the borderline flag), consent-gated lead capture, patient CRUD,
 lead-conversion provenance, the audit trail, the token-lifecycle (refresh, type
 enforcement, admin revocation), the monitoring N+1 regression guard, the concurrency
-guards (optimistic-lock 409 on stale patient edits, exactly-once lead conversion), and that
-`/api/auth/signup` returns 404 (no public staff signup).
+guards (optimistic-lock 409 on stale patient edits, exactly-once lead conversion), degraded
+mode (the public screener keeps working, and DB routes return 503 rather than hanging, when the
+database is unreachable), and that `/api/auth/signup` returns 404 (no public staff signup).
+67 tests, run in CI on every push.
 
 **Frontend** tests use **Vitest + React Testing Library** (jsdom):
 

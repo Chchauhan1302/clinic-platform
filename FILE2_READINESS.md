@@ -63,6 +63,16 @@ docker compose exec mysql mysql -uclinic_readonly -preadonly_pass clinicdb -e "S
 
 DSN example: `mysql+pymysql://clinic_readonly:readonly_pass@localhost:3307/clinicdb`
 
+> **Production note (TiDB Cloud Starter).** The values above are for the local Docker stack. The
+> deployed database is TiDB Cloud Starter (see `DEPLOYMENT.md`), where **every user name must
+> begin with the cluster's prefix**, for example `<prefix>.clinic_readonly`. Before File 2 is
+> deployed there, adapt the `CREATE USER` / `GRANT` statements in `backend/db/readonly_setup.sql`
+> and `mcp_query_server/db/scoping_grants.sql` to the prefixed name, and use a strong password.
+> TiDB listens on port `4000` and requires TLS. File 2's executor (`mysql-connector-python` in
+> `app/executor.py`) has **no TLS settings yet**, so add certificate verification
+> (`ssl_ca=/etc/ssl/certs/ca-certificates.crt`, `ssl_verify_identity=True`) before pointing it
+> at TiDB.
+
 ---
 
 ## 3. The schema contract for the LLM
