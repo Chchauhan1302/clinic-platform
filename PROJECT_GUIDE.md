@@ -17,6 +17,11 @@
 > four accountability/quality hand-offs (a *borderline* honesty flag, data **provenance**,
 > **audit logging**, and an N+1 performance fix). Each is written as Decision → Why → Benefit →
 > Feature. If a fact in Parts 1–17 disagrees with Parts 18–23, **Parts 18–23 win** (they're newer).
+>
+> **Parts 24–28** continue the hardening: the token lifecycle, frontend tests, model-evaluation
+> graphs and database concurrency. **Part 29** is about running it in production: the $0 hosting
+> stack, the July 2026 outage that made the backend survive a missing database, and the December
+> 2026 move from Aiven to TiDB Cloud Starter after Aiven ended free MySQL.
 
 ---
 
@@ -1525,15 +1530,160 @@ is about. All changes are backward-compatible; 61 backend tests pass (56 + 5 new
 
 ---
 
+## Part 29 — Going live and staying live: deployment, the July outage, and the December database move
+
+Parts 1–28 are about building the system. This part is about running it on the public internet
+for $0, and what that taught. The runbook is `DEPLOYMENT.md`. This part explains the *why*.
+
+### 29.1 — The free-tier stack (July 2026)
+
+| Piece | Choice | Why |
+|---|---|---|
+| Frontend | **Vercel** | The React app builds to static files, so a CDN can serve them free, with HTTPS and no sleeping. `frontend/vercel.json` rewrites every path to `index.html`, so client-side routes like `/staff/admin` survive a refresh. |
+| Backend | **Render** free web service, Docker | The backend needs scikit-learn, numpy and scipy pinned to the versions the models were trained with (Part 4). Building `backend/Dockerfile.prod` from GitHub gives the deployed backend exactly those versions. `render.yaml` (a Render "blueprint") keeps the infrastructure reviewable in the repo. |
+| Database | **Aiven** free MySQL (replaced in December, 29.3) | File 1's schema is MySQL, and File 2's whole isolation story is MySQL grants on views. |
+
+Decisions inside that:
+- **One uvicorn worker (`WEB_CONCURRENCY=1`).** Each worker loads scikit-learn, pandas and both
+  models into its own memory, and four workers exceeded the free instance's 512 MB. One worker
+  is plenty for demo traffic, and it keeps the in-memory rate limiter correct, since that
+  limiter is per-process.
+- **Force-add the two `.pkl`s.** Render builds from GitHub, and a git-ignored model means a
+  backend that boots but can't predict. They're small (266 KB and 2.2 MB), so tracking them is
+  cheaper than any artifact store.
+- **`seed_admin.py` reads `ADMIN_EMAIL` / `ADMIN_PASSWORD`.** Production must never be seeded
+  with the demo password `admin12345`. Render's free plan has no shell, so seeding runs once from
+  a developer machine against the production URL.
+- **`VITE_API_URL` is baked in at build time.** Vite substitutes it during the build, so changing
+  the backend URL means redeploying the frontend, not restarting it.
+- **CORS is an explicit allow-list (`ALLOWED_ORIGINS`)** set to the exact Vercel origin, with no
+  wildcard.
+
+### 29.2 — The July outage: the database vanished and everything hung (13–16 July 2026)
+
+**What happened.** The Aiven database disappeared. It turned out to be powered off, not deleted.
+The symptom was the worst kind: no error anywhere, just a public checkup button stuck on
+"Analysing…" forever. Three faults were stacked:
+
+1. **Schema setup ran at import time.** With the database unreachable, the process died before it
+   could serve. Render's edge then held connections open with nothing behind them, so requests
+   neither failed nor succeeded.
+2. **The health check asked the wrong question.** `render.yaml` pointed Render's health check at
+   `/health`, which returns 503 when the database is down. Render only routes traffic to healthy
+   instances, so a database outage made it stop sending *any* traffic, even to routes that need
+   no database.
+3. **Deploys had silently stopped.** Render was crash-looping an old commit instead of building
+   new pushes, and Vercel was connected to a stub repo with the same project name. The fixes sat
+   on GitHub, unbuilt.
+
+**Decisions and why.**
+- **Move schema setup into a startup (lifespan) handler that retries briefly, then boots anyway
+  in degraded mode.** A missing dependency should degrade the service, not kill it. The public
+  screener touches no table, so it keeps working with the database entirely absent, and the
+  clinic's free front door stays open through a database outage.
+- **Return 503, not 500, for database-connection errors.** 503 says "infrastructure unavailable,
+  retry later". 500 would blame the request.
+- **Give the MySQL engine a 5-second connect timeout.** Without one, a dead host ties up the
+  worker for the operating system's TCP timeout, which can be minutes. Fail fast and say why.
+- **On the frontend: a 60-second request timeout, a "server may be waking up" hint after 8
+  seconds, and an error that names the real fault.** 60 seconds because a legitimate free-tier
+  cold start takes about 50. The hint because a silent spinner can't be diagnosed.
+- **Split liveness from readiness.** `/livez` ("is the process up?") never touches the database
+  and always returns 200, and the platform health check uses it. `/health` ("can we reach the
+  database?") keeps its 200/503 contract for monitoring and File 2. Conflating the two questions
+  is what turned a partial outage into a total one.
+- **Declare `autoDeploy: true` in `render.yaml`** instead of inheriting the platform default, so
+  the intent is visible in review and a silent regression is harder to miss.
+
+**The transferable idea:** design for the dependency failing. A partial outage that is loud (a
+503 in milliseconds with a clear message) beats a total outage that is silent (an infinite
+spinner).
+
+### 29.3 — The December move: Aiven to TiDB Cloud Starter (24–28 December 2026)
+
+**What happened.** The site went down again with the same database symptom, but this time the
+July work paid off. `/livez` returned 200, `/health` returned 503 `database: unreachable`, login
+returned 503, and the public checkup **kept working**. The outage was partial and diagnosable in
+a single request. Powering the database back on failed, though. The Aiven console said *"Free
+MySQL plans are no longer available. Upgrade the service to the MySQL developer-1 plan to keep
+using it."* Aiven had ended free MySQL.
+
+**Decision 1: move instead of paying.** Upgrading Aiven would have restored the old data with no
+work, but it costs a monthly fee, and the requirement was $0. Free MySQL hosting had narrowed:
+PlanetScale had also dropped its free plan, Oracle's Always Free MySQL is reported to be
+reachable only from inside Oracle Cloud, and the remaining tiny plans (around 10 MB) are too
+small. **TiDB Cloud Starter** was chosen because it's free with a $0 spending limit and no card,
+offers about 5 GiB, speaks the MySQL protocol, enforces TLS, and has a region (AWS Oregon) next
+to Render's.
+
+**Decision 2: no code change, because the code was already portable.** The models use generic
+SQLAlchemy types (`String(36)` UUIDs, generic `JSON`). There are no stored procedures or
+triggers, and the lead claim is a conditional `UPDATE` rather than `SELECT … FOR UPDATE` (Part
+28). All of that was originally chosen so the test suite could run on SQLite. The same
+discipline meant a different database engine accepted the schema unchanged, and `create_all`
+built every table on first boot. Swapping the host took one environment variable.
+
+**Decision 3: don't migrate the old data.** It was demo data (seeded patients and leads), and
+reading it out of Aiven would have meant paying for the upgrade first. The new database started
+empty, and the admin was re-seeded with a fresh password that was never pasted into a chat.
+
+**Decision 4: trust the system CA bundle and delete the committed Aiven certificate.** Aiven used
+a private certificate authority, so its CA file had to be committed and referenced
+(`ssl_ca=certs/aiven-ca.pem`). TiDB's certificate chains to a public root, so
+`ssl_ca=/etc/ssl/certs/ca-certificates.crt` (shipped in `python:3.11-slim`) plus
+`ssl_verify_cert` and `ssl_verify_identity` gives full verification with nothing in the repo.
+`backend/certs/aiven-ca.pem` was removed.
+
+**Decision 5: open TiDB's IP access list to `0.0.0.0/0`.** Render's free plan has no static
+outbound IP, so there's nothing narrower to allow. The database stays protected by mandatory TLS
+and a generated password. A paid plan with static outbound IPs would allow a tighter rule.
+
+**Obstacles (each cost one round-trip):**
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `Access denied … (using password: YES)` | "Generate Password" was clicked again, which cancelled the copied password | Reset it once and copy it immediately |
+| Connects from a laptop but not from Render | TiDB's access list held only the laptop's IP | Allow `0.0.0.0/0` |
+| TiDB's suggested URL didn't work | It used `mysql+mysqldb://` (that driver isn't installed), `ssl_mode=` (PyMySQL doesn't recognise it) and a `<CA_PATH>` placeholder | `mysql+pymysql://…?ssl_ca=/etc/ssl/certs/ca-certificates.crt&ssl_verify_cert=true&ssl_verify_identity=true` |
+
+**Verified after the move:** `/health` returned `{"status":"ok","database":"ok"}`, admin login
+returned 200, CORS allowed the Vercel origin, and the admin staff and monitoring endpoints
+returned 200. Every suite passes: 67 backend, 28 File 2 and 12 frontend tests.
+
+**A caveat carried forward for File 2:** on TiDB Starter every database user name must start with
+the cluster's prefix, so the `clinic_readonly` user in `readonly_setup.sql` needs adapting, and
+File 2's connector needs TLS settings, before File 2 can be deployed against it
+(`FILE2_READINESS.md` §2).
+
+### 29.4 — Decision log (quick reference)
+
+| Decision | Chosen | Instead of | Why |
+|---|---|---|---|
+| Frontend host | Vercel | — | Free static CDN, HTTPS, never sleeps |
+| Backend host | Render free (Docker) | — | $0, and it builds the production image from GitHub with the pinned ML versions |
+| Worker count | 1 | 4 | 512 MB can't hold four copies of the models |
+| Platform health check | `/livez` (liveness) | `/health` (readiness) | A database outage mustn't stop traffic to routes that need no database |
+| Behaviour when the DB is down | Boot degraded and return 503 fast | Crash at import, then hang | A partial, loud outage beats a total, silent one |
+| Database host (December) | TiDB Cloud Starter | Paying for Aiven; Oracle Always Free; tiny free plans | Free, MySQL-compatible, enough storage, public TLS endpoint |
+| Old data | Start fresh | Pay to export it from Aiven | It was demo data |
+| TLS trust | System CA bundle | A committed cert file | A public CA leaves nothing to commit or rotate |
+| Database access list | `0.0.0.0/0` | An IP allow-list | Render free has no static outbound IP; TLS and the password protect it |
+
+---
+
 *End of guide. Parts 1–9: File 1. Parts 10–17: File 2. Parts 18–23: Phase Three (accuracy,
 honesty, accountability). Parts 24–26: hardening the auth lifecycle and adding full-stack
 test coverage. Part 27: evaluating the screener honestly and being able to defend it. Part 28:
-closing the two concurrency races with the right lock for each. Five sentences tie it all
-together — **never trust the model with the security boundary; enforce it in the database**;
+closing the two concurrency races with the right lock for each. Part 29: getting it live for $0
+and keeping it live through two database outages. Six sentences tie it all together —
+**never trust the model with the security boundary; enforce it in the database**;
 **never let a model output (or a proxied input) claim more certainty than it has; record what
 was estimated and audit who saw it**; **make the credentials short-lived and revocable, and
 make the bug-prone logic testable by isolating it**; **measure an ML feature by the metric
 that matches its real-world stakes — for a screener, sensitivity over accuracy — and show the
-evidence rather than asserting a number**; and **put concurrency guarantees in the database
+evidence rather than asserting a number**; **put concurrency guarantees in the database
 operation itself, choosing pessimistic locking when an action must happen exactly once and
-optimistic locking when conflicts are rare but silent overwrites are unacceptable.***
+optimistic locking when conflicts are rare but silent overwrites are unacceptable**; and
+**design for the platform failing: separate "is the process up" from "is the database
+reachable", keep the database-free paths working, and keep the code portable enough that losing
+a provider costs one environment variable.***
